@@ -236,15 +236,18 @@ class Pass28BrowserCancelTest {
         val tid = confirmedStreaming("M.jpg", 5_000L, 5_000L)
         TransferManager.complete(tid)
         assertEquals(TransferManager.Status.COMPLETED, statusOf(tid))
-        // The user re-requests the same file (re-tap Get / Resend): the QS
-        // flow mints its fresh delivery identity (or re-opens the row —
-        // either way it is a NEW logical attempt), and whatever identity it
-        // uses, the NEXT interception abort must be Case A — the re-await —
-        // exactly like the first delivery: the fresh attempt's reAwaitedOnce
-        // latch starts clear, never inheriting the previous attempt's.
+        // The user re-requests the same file: uniqueQueueName mints a NEW
+        // item name for every genuine re-send (and since PASS 29 a re-request
+        // of the SAME name inside the completed window is absorbed into the
+        // same identity — the duplicate-delivery fix — so a FRESH attempt is,
+        // by construction, always a NEW name). The fresh name mints a fresh
+        // identity whose reAwaitedOnce latch starts clear: its first
+        // interception abort is Case A — the re-await — exactly like the
+        // first delivery's was.
         val tid2 = TransferManager.claimOrStartActiveQuickShare(
-            "qs-M.jpg", peerIp, "M.jpg", 5_000L, peerName, null)
+            "qs-M-2.jpg", peerIp, "M-2.jpg", 5_000L, peerName, null)
         assertNotNull(tid2)
+        assertTrue(tid2 != tid)
         TransferManager.markHandoffEligible(tid2)
         TransferManager.downloadConnectionAborted(tid2)
         assertEquals(TransferManager.Status.ACTIVE, statusOf(tid2))

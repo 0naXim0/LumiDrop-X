@@ -168,9 +168,36 @@ fun showMusicPickerSheet(
 
     /** ── Pass-40 (#3) + Pass-41 (§6): a track reveal that is waiting for the ──
      *  library — either the opener's focus track (the sheet was opened BY the
-     *  floating player) or a focus request that raced the load. Applied by the
+     *  floating player) or a focus request that raced the load. Applied by
      *  first submitAll() that runs with loaded == true. */
     var pendingFocusTrack: MusicPlayback.Track? = focusTrack
+
+    /** ── PASS 31: the OPENING-MODE resolution, applied by the first submit ──
+     *  that carries a loaded library (the exact pendingFocusTrack
+     *  discipline): "specific" → the configured folder's track view
+     *  (validated against the LIVE library); "last" (the fresh-install
+     *  default) → the remembered browsing scope ("" = the folder list, the
+     *  All-Tracks sentinel, or one folder's path), validated the same way.
+     *  An opener focusTrack still takes priority — a sheet opened BY the
+     *  floating player reveals the playing track, exactly as before. */
+    var pendingOpenScope: String? = null
+    var pendingOpenScopeIsSpecific = false
+    if (focusTrack == null) {
+        // ── PASS 31: the PURE decision (OpeningModes.musicOpeningScope, ──
+        // pinned by the JVM battery): the configured pick when the specific
+        // mode is active, otherwise the remembered scope. The pick resolves
+        // against the LIVE library in applyPendingOpenScope below — a folder
+        // with no music falls back honestly, and the configuration is never
+        // silently replaced.
+        val scope = OpeningModes.musicOpeningScope(
+            SettingsManager.getMusicOpenMode(ctx),
+            SettingsManager.getMusicSpecificDir(ctx),
+            SettingsManager.getLastMusicDir(ctx))
+        if (scope != null) {
+            pendingOpenScope = scope
+            pendingOpenScopeIsSpecific = SettingsManager.getMusicOpenMode(ctx) == OpeningModes.SPECIFIC
+        }
+    }
 
     var sortKey = MusicSortKey.TITLE
     var sortDesc = false
@@ -1332,6 +1359,17 @@ fun showMusicPickerSheet(
 
     fun open(path: String?) {
         openFolder = path
+        // ── PASS 31: while Remember mode is active, every genuine scope ──
+        // switch IS the "last opened" value ("" = the folder list, the
+        // All-Tracks sentinel, or one folder's path). In specific mode
+        // NOTHING is written — the remembered value keeps reflecting
+        // Remember-mode browsing (switching back resumes where the user
+        // last was in THAT mode), and browsing around can never silently
+        // replace the configured directory.
+        try {
+            if (SettingsManager.getMusicOpenMode(ctx) != "specific")
+                SettingsManager.setLastMusicDir(ctx, path ?: "")
+        } catch (e: Exception) { /* preference-only — never break navigation */ }
         // ── GOAT-PASS 10 (§3): the scope's OWN remembered sorting — every
         // browsing scope restores exactly what was left there, independently
         // of every other scope; an unconfigured one keeps the default
@@ -1341,6 +1379,31 @@ fun showMusicPickerSheet(
         searchBox.setText("")
         anchorKey = null   // a different scope invalidates the anchor
         submitAll()
+    }
+
+    /** ── PASS 31: applies the opening-mode resolution once the library is ──
+     *  loaded and grouped (the pendingOpenScope setter's doc). Nothing is
+     *  ever re-saved here — the stored configuration survives every open,
+     *  valid or not, until the user changes it from the ⋮ menu; an
+     *  unresolvable scope falls back honestly to the folder list. */
+    fun applyPendingOpenScope() {
+        val raw = pendingOpenScope
+        val isSpecific = pendingOpenScopeIsSpecific
+        pendingOpenScope = null
+        pendingOpenScopeIsSpecific = false
+        if (raw == null || openFolder != null) return   // nothing pending, or a reveal already claimed the scope
+        if (raw == ALL_TRACKS) { open(ALL_TRACKS); return }
+        if (raw.isBlank()) return                       // the folder list — already the default scope
+        if (folders.any { it.path == raw }) { open(raw); return }
+        // Not a live audio folder in the library: honest fallback. In
+        // specific mode SAY it (a user configuration could not be honored);
+        // in remember mode a stale remembered scope quietly opens the
+        // folder list (it is only a starting hint).
+        if (isSpecific) {
+            try { android.widget.Toast.makeText(ctx,
+                "That folder has no music in your library — showing all music folders (change it from the ⋮ menu)",
+                android.widget.Toast.LENGTH_LONG).show() } catch (e: Exception) { /* toast only */ }
+        }
     }
 
     // ── Pass-40 (#3) + Pass-41 (§6): the exact-track REVEAL ────────────────────
@@ -1844,6 +1907,23 @@ fun showMusicPickerSheet(
         opts.add(PickerOption("DIR_DESC", "Descending", sortDesc))
         opts.add(PickerOption("", "", divider = true))
         opts.add(PickerOption("HIDDEN", "Show hidden files", showHidden))
+        // ── PASS 31: the OPENING MODES — two MUTUALLY EXCLUSIVE choices ──
+        // (one stored mode value, radio semantics), the Music twin of the
+        // Files sheet's group. The Music sheet had NO opening-memory before
+        // this pass (it always opened on the folder list); Remember mode is
+        // its fresh-install default, and with nothing remembered yet it
+        // opens exactly where it always did. The specific item's label
+        // carries the configured folder's name so the user can always see
+        // which directory Music will open in.
+        val musicMode = SettingsManager.getMusicOpenMode(ctx)
+        val musicSpecific = SettingsManager.getMusicSpecificDir(ctx)
+        opts.add(PickerOption("LAST_DIR", "Remember last opened folder",
+            musicMode != "specific", iconRes = R.drawable.ic_folder))
+        opts.add(PickerOption("SPECIFIC_DIR",
+            if (musicMode == "specific" && musicSpecific != null)
+                "Open in specific folder · ${try { File(musicSpecific).name } catch (e: Exception) { musicSpecific }}"
+            else "Open in specific folder…",
+            musicMode == "specific", iconRes = R.drawable.ic_folder))
         // ── GOAT-PASS 10 (§3): Apply to all — the same clearly-labelled ──
         // deliberate extra the Files sheet's menu carries (after the hidden
         // toggle, separated by its own divider): it applies the CURRENT
@@ -1873,6 +1953,41 @@ fun showMusicPickerSheet(
                 "COPY" -> { armMusicClipboard(false); return@showPickerOptionsMenu }
                 "CUT" -> { armMusicClipboard(true); return@showPickerOptionsMenu }
                 "PASTE" -> { pasteMusicClipboard(); return@showPickerOptionsMenu }
+                // ── PASS 31: the two-mode handlers (terminal actions — no ──
+                // sorting state is touched, so the shared tail below must not
+                // run for either).
+                "LAST_DIR" -> {
+                    // Selecting Remember mode — from specific mode — turns on
+                    // remembering and adopts the CURRENT browsing scope as the
+                    // remembered one. Tapping it while ALREADY active is a
+                    // no-op: the two modes are mutually exclusive radio
+                    // choices, never a third hidden state.
+                    if (SettingsManager.getMusicOpenMode(ctx) == "specific") {
+                        SettingsManager.setMusicOpenMode(ctx, "last")
+                        SettingsManager.setLastMusicDir(ctx, openFolder ?: "")
+                        try { android.widget.Toast.makeText(ctx, "Music will open where you last left it", android.widget.Toast.LENGTH_SHORT).show() } catch (e: Exception) { /* toast only */ }
+                    }
+                    return@showPickerOptionsMenu
+                }
+                "SPECIFIC_DIR" -> {
+                    // The app's own multi-root folder browser (the same
+                    // picker the Files sheet now uses and the Received
+                    // destination always has): plain File paths under the
+                    // app's existing storage access — no new permissions,
+                    // cancel-safe by construction (canceling keeps the
+                    // previous valid configuration untouched). Picking
+                    // stores the directory and switches the mode.
+                    val start = run {
+                        val cur = SettingsManager.getMusicSpecificDir(ctx)?.let { f -> File(f) }
+                        if (cur != null && cur.isDirectory) cur else File(rootDirPath)
+                    }
+                    showFolderPickerDialog(ctx, start) { path, _ ->
+                        SettingsManager.setMusicSpecificDir(ctx, path)
+                        SettingsManager.setMusicOpenMode(ctx, "specific")
+                        try { android.widget.Toast.makeText(ctx, "Music will open in \"${File(path).name}\"", android.widget.Toast.LENGTH_SHORT).show() } catch (e: Exception) { /* toast only */ }
+                    }
+                    return@showPickerOptionsMenu
+                }
             }
             when (id) {
                 "KEY_TITLE" -> sortKey = MusicSortKey.TITLE
@@ -2112,6 +2227,9 @@ fun showMusicPickerSheet(
         // frame with a loaded library is where a sheet opened BY the floating
         // player scrolls to (and flashes) the playing track.
         pendingFocusTrack?.let { t -> pendingFocusTrack = null; focusOnTrack(t) }
+        // ── PASS 31: the opening-mode resolution (specific folder / last
+        // remembered scope) — applied now that the library is resident.
+        try { applyPendingOpenScope() } catch (e: Exception) { /* a starting hint, never fatal */ }
     } else {
         scope.launch {
             val audio = MediaLibrary.queryAudio(ctx)
@@ -2123,6 +2241,9 @@ fun showMusicPickerSheet(
             loaded = true
             submitAll()
             pendingFocusTrack?.let { t -> pendingFocusTrack = null; focusOnTrack(t) }
+            // ── PASS 31: the opening-mode resolution — same as the cached
+            // first frame above.
+            try { applyPendingOpenScope() } catch (e: Exception) { /* a starting hint, never fatal */ }
         }
     }
 }

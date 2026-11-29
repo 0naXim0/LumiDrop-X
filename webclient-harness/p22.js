@@ -95,10 +95,24 @@ function row(name, state, received, total, rq, pd) {
   return { i: 'k:' + name, n: name, d: 'dl', s: state, r: received || 0, t: total || 1000,
     b: 0, rq: (rq === undefined ? true : rq), pd: !!pd, ho: false };
 }
-function snap(rows) { try { xfersApply(rows); } catch (e) { console.log('   xfersApply threw:', e.message); } }
+// ── PASS 30 harness maintenance: snap() now models the REAL channel signal ──
+// — an arriving snapshot ALWAYS refreshes _lastQStateAtMs (see handleQState),
+// and the pump's Pass-30 channel-liveness rule reads exactly that stamp. The
+// two cases that used to advance the clock past a release window WITHOUT a
+// snapshot (C1b/C6) now snap first: with a live channel the release behaves
+// exactly as before; 9s of channel silence is an outage, and holding there is
+// precisely the behavior Pass 30 pins (see p30.js).
+function snap(rows) {
+  try { xfersApply(rows); } catch (e) { console.log('   xfersApply threw:', e.message); }
+  try { _lastQStateAtMs = Date.now(); } catch (e2) {}
+}
 function resetXfer() { XFER.items = {}; XFER.order = []; }
 
 // ══ TEST B — the exact 12-video reproduction ═════════════════════════════
+// PASS 30: the pump's channel-liveness rule reads _lastQStateAtMs, which a
+// REAL page has from its initial state fetch at load — model it (the harness
+// previously drove the pump with no channel signal at all).
+snap([]);
 const vids = [];
 for (let i = 1; i <= 12; i++) {
   const p = '/storage/emulated/0/DCIM/Camera/VID_20260' + (i < 10 ? '0' + i : i) + '.mp4';
@@ -140,9 +154,12 @@ check('B6 five completions → six dispatches (one at a time)', __dispatched.len
 try { openVid(vids[10], 'VID_2026011.mp4'); openVid(vids[11], 'VID_2026012.mp4'); } catch (e) { console.log('   openVid note:', e.message); }
 const done6 = doneRows.slice();
 snap(done6.concat([row('VID_2026006.mp4', 'active', 300, 1000)]));
+// PASS 30: each virtual gap now lands its snapshot BEFORE the next tick — a
+// healthy server answers the state fetch, so the channel stays fresh and no
+// outage is declared (the outage-and-recovery behavior is pinned by p30.js).
 __now += 10000; snap(done6.concat([row('VID_2026006.mp4', 'active', 600, 1000)]));
 __now += 10000; snap(done6.concat([row('VID_2026006.mp4', 'active', 900, 1000)]));
-__now += 10000; global._dlPumpTick();
+global._dlPumpTick();
 try { closeVid(); } catch (e) { }
 __now += 100; global._dlPumpTick();
 snap(done6.concat([row('VID_2026006.mp4', 'active', 950, 1000)]));
@@ -170,7 +187,8 @@ const s1 = '/v/a.mp4', s2 = '/v/b.mp4';
 _dlPumpEnqueue(s1, 'a.mp4'); _dlPumpEnqueue(s2, 'b.mp4');
 check('C1a window holds at one', __dispatched.length === 1 && _dlPumpQ.length === 1);
 snap([row('a.mp4', 'pending', 0, 1000, false)]);       // request never arrived (rq=false)
-__now += 9000; global._dlPumpTick();
+__now += 9000; snap([row('a.mp4', 'pending', 0, 1000, false)]);   // a LIVE channel still reports it unrequested
+global._dlPumpTick();
 check('C1b swallowed dispatch freed the slot → next item flows', __dispatched.length === 2, 'got ' + __dispatched.length);
 
 resetXfer();
@@ -235,7 +253,7 @@ setTimeout(() => {                                     // the 400ms re-fire (rea
     for (const k in _dlPumpSlots) delete _dlPumpSlots[k];
     _dlPumpEnqueue(s1, 'a.mp4'); _dlPumpEnqueue(s2, 'b.mp4');
     global._dlPumpTick();
-    __now += 7000; global._dlPumpTick();                // row never appears
+    __now += 7000; snap([]); global._dlPumpTick();       // row never appears; a LIVE channel reports an empty list
     check('C6 missing row frees its slot after the window', __dispatched.length === 2, 'got ' + __dispatched.length);
 
     console.log('════', 'PASS:' + pass, 'FAIL:' + fail, '════');

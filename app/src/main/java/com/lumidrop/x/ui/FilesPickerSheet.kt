@@ -215,28 +215,84 @@ internal fun invalidateNativeSearchIndex() {
  *  its content already resident instead of paying the cold dentry-cache
  *  walk. Called exactly once per process by AppPrewarm, never from the UI.
  *  Failure of any step is silently ignored — the sheet's own load() is the
- *  correctness path and works with or without a warmed cache. */
-internal fun prewarmFilesSheetCache() {
+ *  correctness path and works with or without a warmed cache.
+ *
+ *  ── PASS 31 (first-open performance — the REAL gap): the root was always ──
+ *  warmed, but the sheet does not OPEN on the root — with Remember Last
+ *  Opened (the default) or the new Specific-directory mode it opens on the
+ *  user's remembered/configured directory, often several levels deep, whose
+ *  listing was never prewarmed: the first open paid a cold canonicalFile
+ *  pass, a cold ancestor-validation walk AND a cold listFiles() of exactly
+ *  that directory. This prewarm now ALSO warms the directory the next open
+ *  will actually resolve to (the specific pick when that mode is active,
+ *  otherwise the remembered one), validated the same way the open itself
+ *  validates it — so the FIRST frame after launch paints the real starting
+ *  content from resident data instead of spinner-first. The target read is
+ *  best-effort: absent/dead targets simply skip (the root warm above still
+ *  happened, and the open's own validation remains the correctness path). */
+internal fun prewarmFilesSheetCache(context: android.content.Context? = null) {
     try {
         val root = try {
             @Suppress("DEPRECATION")
             android.os.Environment.getExternalStorageDirectory()
         } catch (e: Exception) { null } ?: return
-        if (FilesSheetCache.get(root.absolutePath) != null) return   // already warm
-        val kids = try { root.listFiles() } catch (e: Exception) { null } ?: return
-        val entries = kids.mapNotNull { f ->
-            try {
-                val isDir = f.isDirectory
-                Entry(
-                    file = f,
-                    isDir = isDir,
-                    size = if (isDir) 0L else f.length(),
-                    mtime = try { f.lastModified() } catch (e: Exception) { 0L },
-                    childCount = if (isDir) try { f.listFiles()?.size ?: 0 } catch (e: Exception) { 0 } else 0,
-                )
-            } catch (e: Exception) { null }
+        if (FilesSheetCache.get(root.absolutePath) == null) {
+            val kids = try { root.listFiles() } catch (e: Exception) { null }
+            if (kids != null) {
+                val entries = kids.mapNotNull { f ->
+                    try {
+                        val isDir = f.isDirectory
+                        Entry(
+                            file = f,
+                            isDir = isDir,
+                            size = if (isDir) 0L else f.length(),
+                            mtime = try { f.lastModified() } catch (e: Exception) { 0L },
+                            childCount = if (isDir) try { f.listFiles()?.size ?: 0 } catch (e: Exception) { 0 } else 0,
+                        )
+                    } catch (e: Exception) { null }
+                }
+                FilesSheetCache.put(root.absolutePath, entries)
+            }
         }
-        FilesSheetCache.put(root.absolutePath, entries)
+        // ── PASS 31: the ACTUAL next-open target (specific pick when that ──
+        // mode is active, otherwise the remembered directory) — its walk
+        // warms every ancestor's dentry along the way, exactly the path the
+        // open's validation will touch.
+        if (context != null) {
+            val target: String? = try {
+                if (com.lumidrop.x.settings.SettingsManager.getFilesOpenMode(context) == "specific")
+                    com.lumidrop.x.settings.SettingsManager.getFilesSpecificDir(context)
+                else com.lumidrop.x.settings.SettingsManager.getLastFilesDir(context)
+            } catch (e: Exception) { null }
+            if (target != null) {
+                var candidate: java.io.File? = try { java.io.File(target).canonicalFile } catch (e: Exception) { null }
+                var guard = 0
+                while (candidate != null && guard++ < 64) {
+                    val alive = try { candidate.isDirectory && candidate.canRead() } catch (e: Exception) { false }
+                    if (alive) break
+                    candidate = candidate.parentFile
+                }
+                if (candidate != null && candidate.absolutePath != root.absolutePath &&
+                    FilesSheetCache.get(candidate.absolutePath) == null) {
+                    val tKids = try { candidate.listFiles() } catch (e: Exception) { null }
+                    if (tKids != null) {
+                        val tEntries = tKids.mapNotNull { f ->
+                            try {
+                                val isDir = f.isDirectory
+                                Entry(
+                                    file = f,
+                                    isDir = isDir,
+                                    size = if (isDir) 0L else f.length(),
+                                    mtime = try { f.lastModified() } catch (e: Exception) { 0L },
+                                    childCount = 0,   // the interactive fill pass owns counts
+                                )
+                            } catch (e: Exception) { null }
+                        }
+                        FilesSheetCache.put(candidate.absolutePath, tEntries)
+                    }
+                }
+            }
+        }
     } catch (e: Exception) { /* prewarm is best-effort, always */ }
 }
 
@@ -420,6 +476,14 @@ fun showFilesPickerSheet(
         volumesProbedAtMs = now
         volumesCache = ExternalVolumes.mounted(ctx)
     }
+
+    // ── PASS 31 (opening performance): the sheet-open load() shares the ──
+    // volume list the build ALREADY resolved this same frame (line above —
+    // nothing can mount or unmount between the two, microseconds apart on
+    // one thread), so the open's first load skips the second storage
+    // round-trip; every later navigation keeps the per-call freshness
+    // exactly as before.
+    var firstLoadAfterBuild = true
 
     // ── The selection model (#3) ──────────────────────────────────────────────
     /** Root picks by absolute path (insertion = pick order). */
@@ -2169,7 +2233,10 @@ fun showFilesPickerSheet(
     fun load() {
         // ── Pass-44 (§8): keep the switcher honest on every navigation ──
         // (a card pulled mid-browse disappears from the list right away).
-        refreshVolumes()
+        // PASS 31: the sheet-OPEN call reuses this frame's build-time
+        // resolution (see firstLoadAfterBuild) — one storage probe per
+        // open, not two.
+        if (firstLoadAfterBuild) firstLoadAfterBuild = false else refreshVolumes()
         // ── Pass-44 (§8): the browsed volume can vanish underneath the ──
         // user (card pulled, unmounted, permission revoked). Honest
         // recovery, never a silent empty listing of a dead path: say what
@@ -2787,12 +2854,21 @@ fun showFilesPickerSheet(
         opts.add(PickerOption("DIR_DESC", "Descending", sortDesc))
         opts.add(PickerOption("", "", divider = true))
         opts.add(PickerOption("HIDDEN", "Show hidden files", showHidden))
-        // ── GOAT-PASS 5 (§5): Remember Last Opened Directory — enabled by ──
-        // default for existing and new users; the check mark shows the live
-        // state, a tap flips it immediately (persisted), and the sheet's
-        // next open honours whichever state is current.
+        // ── PASS 31: the OPENING MODES — two MUTUALLY EXCLUSIVE choices ──
+        // (one stored mode value per sheet; radio semantics: tapping the
+        // already-active mode is a no-op, never a hidden third state). The
+        // check marks show the live state; the specific item's label carries
+        // the configured folder's name so the user can always see which
+        // directory Files will open in.
+        val filesMode = SettingsManager.getFilesOpenMode(ctx)
+        val filesSpecific = SettingsManager.getFilesSpecificDir(ctx)
         opts.add(PickerOption("LAST_DIR", "Remember last opened folder",
-            SettingsManager.isRememberLastDir(ctx), iconRes = R.drawable.ic_folder))
+            filesMode != "specific" && SettingsManager.isRememberLastDir(ctx), iconRes = R.drawable.ic_folder))
+        opts.add(PickerOption("SPECIFIC_DIR",
+            if (filesMode == "specific" && filesSpecific != null)
+                "Open in specific folder · ${try { File(filesSpecific).name } catch (e: Exception) { filesSpecific }}"
+            else "Open in specific folder…",
+            filesMode == "specific", iconRes = R.drawable.ic_folder))
         // ── Pass-40 (#1): Apply to all — one clearly-labelled action at ──
         // the menu's end (after the hidden toggle, separated by its own
         // divider, so the everyday picks stay a tight group and the bulk
@@ -2848,17 +2924,45 @@ fun showFilesPickerSheet(
                 "KEY_TYPE" -> sortKey = FilesSortKey.TYPE
                 "DIR_ASC" -> sortDesc = false
                 "DIR_DESC" -> sortDesc = true
-                // ── GOAT-PASS 5 (§5): flip and persist immediately. Enabling
-                // adopts the CURRENT directory as the remembered one (the
-                // location the user is looking at right now is the most
-                // truthful "last opened"); disabling keeps the stored value
-                // dormant — the sheet simply opens on the root until the
-                // user re-enables, and re-enabling re-adopts whatever
-                // directory is current then.
+                // ── PASS 31: the two-mode handlers. Both are terminal ──
+                // actions (no sorting state is touched, so the shared tail
+                // below must not run for either).
                 "LAST_DIR" -> {
-                    val nowOn = !SettingsManager.isRememberLastDir(ctx)
-                    SettingsManager.setRememberLastDir(ctx, nowOn)
-                    if (nowOn) SettingsManager.setLastFilesDir(ctx, currentDir.absolutePath)
+                    // Selecting Remember mode — from the specific mode or
+                    // from the legacy remember-off state — turns remembering
+                    // on and adopts the directory the user is looking at as
+                    // the remembered one (the location on screen is the most
+                    // truthful "last opened"). Tapping it while ALREADY
+                    // active is a no-op: the two modes are mutually
+                    // exclusive radio choices, never a third hidden state.
+                    if (SettingsManager.getFilesOpenMode(ctx) == "specific" ||
+                        !SettingsManager.isRememberLastDir(ctx)) {
+                        SettingsManager.setFilesOpenMode(ctx, "last")
+                        SettingsManager.setRememberLastDir(ctx, true)
+                        SettingsManager.setLastFilesDir(ctx, currentDir.absolutePath)
+                        try { Toast.makeText(ctx, "Files will open where you last left it", Toast.LENGTH_SHORT).show() } catch (e: Exception) { /* toast only */ }
+                    }
+                    return@showPickerOptionsMenu
+                }
+                "SPECIFIC_DIR" -> {
+                    // The app's own multi-root folder browser (the same
+                    // picker the Received destination uses): plain File
+                    // paths under the app's existing storage access — NO new
+                    // permissions, no SAF/URI mismatch, cancel-safe by
+                    // construction (nothing is written until a directory is
+                    // actually picked; canceling keeps the previous valid
+                    // configuration untouched). Picking stores the directory
+                    // and switches the mode — one stored mode value, so the
+                    // two choices can never both be active.
+                    val start = run {
+                        val cur = SettingsManager.getFilesSpecificDir(ctx)?.let { f -> File(f) }
+                        if (cur != null && cur.isDirectory) cur else currentDir
+                    }
+                    showFolderPickerDialog(ctx, start) { path, _ ->
+                        SettingsManager.setFilesSpecificDir(ctx, path)
+                        SettingsManager.setFilesOpenMode(ctx, "specific")
+                        try { Toast.makeText(ctx, "Files will open in \"${File(path).name}\"", Toast.LENGTH_SHORT).show() } catch (e: Exception) { /* toast only */ }
+                    }
                     return@showPickerOptionsMenu
                 }
                 "HIDDEN" -> {
@@ -3167,30 +3271,103 @@ fun showFilesPickerSheet(
             }
             if (volRoot != null) rootDir = volRoot.root
             currentDir = startDir.canonicalFile
-        } else if (SettingsManager.isRememberLastDir(ctx)) {
-            val remembered = SettingsManager.getLastFilesDir(ctx)
-            if (remembered != null) {
-                // Walk up to the nearest ancestor that is a readable
-                // directory INSIDE the current root volume — at most to the
-                // storage root itself; a remembered path on another volume
-                // (or above the root) is ignored entirely.
-                var candidate: File? = File(remembered)
-                var guard = 0
-                while (candidate != null && guard++ < 64) {
-                    val p = candidate.absolutePath
-                    val insideRoot = p == rootDir.absolutePath || p.startsWith(rootDir.absolutePath + "/")
-                    if (!insideRoot) { candidate = null; break }
-                    val alive = try { candidate.isDirectory && candidate.canRead() } catch (e: Exception) { false }
-                    if (alive) break
-                    candidate = candidate.parentFile
+        } else {
+            // ── PASS 31: the OPENING-MODE resolution — one PURE decision ──
+            // (see OpeningModes.filesOpeningTarget, whose whole table the JVM
+            // battery pins). "specific" (a user-configured directory) takes
+            // priority; every other state — "last", or a user who never
+            // touched the Pass-31 mode picker (every existing installation
+            // at upgrade time) — resolves through the exact legacy branch,
+            // so no stored behaviour is reset by the update.
+            when (val t = OpeningModes.filesOpeningTarget(
+                SettingsManager.getFilesOpenMode(ctx),
+                SettingsManager.getFilesSpecificDir(ctx),
+                SettingsManager.getLastFilesDir(ctx),
+                SettingsManager.isRememberLastDir(ctx))) {
+                is OpeningModes.FilesTarget.Specific -> {
+                    // The configured directory is validated on EVERY open —
+                    // never trusted, and never silently re-saved: a deleted,
+                    // moved, unmounted or permission-revoked pick falls back to
+                    // its nearest living parent INSIDE its own volume (at most
+                    // that volume's root), says so honestly, and the stored
+                    // configuration stays exactly as the user set it until they
+                    // change it from the ⋮ menu.
+                    var fellBack = false
+                    var resolved: File? = null
+                    val cfgPath = try { File(t.path).canonicalFile } catch (e: Exception) { null }
+                    if (cfgPath != null) {
+                        // Root the browsing volume at whichever MOUNTED volume
+                        // contains the pick (an SD/USB pick browses its own
+                        // volume, exactly like the Open-Received-Folder flow).
+                        // volumesCache was resolved at build time THIS frame —
+                        // nothing can mount or unmount between the two, so no
+                        // second storage query is needed here.
+                        val vp = cfgPath.absolutePath
+                        val volRoot: File = volumesCache.firstOrNull { v ->
+                            vp == v.root.absolutePath || vp.startsWith(v.root.absolutePath + "/")
+                        }?.root ?: rootDir    // not on any removable volume → the current (internal) root
+                        var candidate: File? = cfgPath
+                        var guard = 0
+                        while (candidate != null && guard++ < 64) {
+                            val alive = try { candidate.isDirectory && candidate.canRead() } catch (e: Exception) { false }
+                            if (alive) break
+                            fellBack = true
+                            // Never walk out of the pick's own volume root —
+                            // above it lies /storage, which is not a browsable
+                            // destination.
+                            if (candidate.absolutePath == volRoot.absolutePath) { candidate = null } else {
+                                val parent = candidate.parentFile
+                                // Only ancestors at or below the volume root qualify.
+                                if (parent == null || !parent.absolutePath.startsWith(volRoot.absolutePath)) candidate = null else candidate = parent
+                            }
+                        }
+                        if (candidate != null) resolved = candidate
+                        if (resolved != null) {
+                            rootDir = volRoot
+                            if (resolved.absolutePath != rootDir.absolutePath) currentDir = resolved!!
+                        } else { resolved = rootDir }   // the whole volume is unreachable → the internal root
+                    }
+                    // ── PASS 33: the visit-time announcement is gated to the ──
+                    // honest FALLBACKS only (the decision lives in
+                    // OpeningModes.filesVisitAnnouncement, pinnable on the
+                    // JVM). Pass 31 also toasted "Opening your configured
+                    // folder" on EVERY successful open — a mode the user
+                    // deliberately configured, so the toast fired on every
+                    // visit to the sheet and read as noise. The happy path
+                    // is now silent: the sheet visibly opening in the
+                    // configured folder is its own feedback, and the header
+                    // carries the folder's name. A toast still fires when
+                    // the configuration could NOT be honored, because then
+                    // the user must know where they landed and why.
+                    try {
+                        val msg = OpeningModes.filesVisitAnnouncement(resolved != null, fellBack)
+                        if (msg != null) Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                    } catch (e: Exception) { /* never block the open over a toast */ }
                 }
-                if (candidate != null && candidate.absolutePath != rootDir.absolutePath) {
-                    currentDir = candidate
-                    // The remembered directory's own stored sorting is applied
-                    // by the chrome block just below (applyStoredSort
-                    // (currentDir)) — restoring currentDir here is all that
-                    // is needed.
+                is OpeningModes.FilesTarget.Remembered -> {
+                    // Walk up to the nearest ancestor that is a readable
+                    // directory INSIDE the current root volume — at most to the
+                    // storage root itself; a remembered path on another volume
+                    // (or above the root) is ignored entirely.
+                    var candidate: File? = File(t.path)
+                    var guard = 0
+                    while (candidate != null && guard++ < 64) {
+                        val p = candidate.absolutePath
+                        val insideRoot = p == rootDir.absolutePath || p.startsWith(rootDir.absolutePath + "/")
+                        if (!insideRoot) { candidate = null; break }
+                        val alive = try { candidate.isDirectory && candidate.canRead() } catch (e: Exception) { false }
+                        if (alive) break
+                        candidate = candidate.parentFile
+                    }
+                    if (candidate != null && candidate.absolutePath != rootDir.absolutePath) {
+                        currentDir = candidate
+                        // The remembered directory's own stored sorting is applied
+                        // by the chrome block just below (applyStoredSort
+                        // (currentDir)) — restoring currentDir here is all that
+                        // is needed.
+                    }
                 }
+                OpeningModes.FilesTarget.Root -> { /* the default root open — a no-op */ }
             }
         }
     } catch (e: Exception) { /* preference-only — never block the sheet open */ }

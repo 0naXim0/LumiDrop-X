@@ -2186,18 +2186,46 @@ document.getElementById('pwd').focus();
         }
     }
 
-    // Collision-safe name: if a file with the same base already exists in the
-    // queue, appends (1), (2), … until the name is unique.
-    private fun uniqueQueueName(raw: String): String {
+    // ── PASS 30 (transfer-identity integrity) ────────────────────────────────
+    // The name mint is now ATOMIC with the queue insert and consults the
+    // identity's WHOLE lifecycle, not just the visible queue: two concurrent
+    // sends of the same file can no longer mint the same name (both checked
+    // the queue before either inserted), and a name whose row identity is
+    // still claimable/attachable/re-openable/absorbable for the targeted
+    // peers can no longer be reused at all — the previous queue-only check
+    // let a SECOND legitimate send of "Report.zip" reuse the name right
+    // after the first completed (the queue had already consumed the item),
+    // and the Pass-29 duplicate absorb then swallowed that legitimate new
+    // send into the previous completed transfer. A genuinely new send now
+    // mints "Report (1).zip" (the SAME collision convention the visible
+    // queue always used) and gets its own fresh identity immediately — it
+    // never waits for any deduplication window to expire.
+    private val qsMintLock = Any()
+
+    /** Collision-safe name across the identity's WHOLE lifecycle: if the raw
+     *  name is still taken — in the visible queue, in the in-flight cache
+     *  (consumed but recent), or as a live row / recent terminal-memory
+     *  identity for the targeted peers (see TransferManager.qsIdentityInUse)
+     *  — appends (1), (2), … until the name is unique. [targets] is the
+     *  send's target IP set (null = broadcast — every peer's identity
+     *  counts); the queue/in-flight checks stay global because those are
+     *  the DISPLAY-level names every client sees. */
+    private fun uniqueQueueName(raw: String, targets: Set<String>? = null): String {
         val existing = quickShareQueue.map { it.name }.toSet()
-        if (raw !in existing) return raw
+        val inflight = inFlightQS.keys
+        val rowTaken: (String) -> Boolean = { n ->
+            n in inflight || (if (targets.isNullOrEmpty())
+                TransferManager.qsIdentityInUse(n, null)
+            else TransferManager.qsIdentityInUse(n, targets))
+        }
+        if (raw !in existing && !rowTaken(raw)) return raw
         val dot = raw.lastIndexOf('.')
         val base = if (dot > 0) raw.substring(0, dot) else raw
         val ext  = if (dot > 0) raw.substring(dot) else ""
         var n = 1
         while (true) {
             val candidate = "$base ($n)$ext"
-            if (candidate !in existing) return candidate
+            if (candidate !in existing && !rowTaken(candidate)) return candidate
             n++
         }
     }
@@ -2559,10 +2587,37 @@ document.getElementById('pwd').focus();
         // logical delivery, exactly like every other download surface.
         val zipOctet   = s.parameters["octet"]?.firstOrNull() == "1"
         val zipHandoff = s.parameters["handoff"]?.firstOrNull() == "1"
-        val tid = TransferManager.claimOrStartActivePlainDownload(zipName, -1L, ip, peerName, null)
+        // ── PASS 29 (duplicate delivery — the archive side of the QS fix) ──
+        // The selection TOKEN is this archive download's unique identity. A
+        // late duplicate GET carrying the SAME token (the download manager's
+        // redundant second fetch, the exact shape that minted a second row +
+        // a second History entry for one small-ZIP send) is served through
+        // the SAME logical delivery — its completed row absorbs it with ZERO
+        // state change: progress/completion/abort all no-op on a terminal
+        // row, so no second record, no false Completed, no re-await wedge.
+        // A NEW token (a deliberate new "Download as ZIP") matches nothing
+        // and gets its own fresh row exactly as before.
+        // ── PASS 30 (race-safe): the token→identity association is ──
+        // registered HERE, at request time, the moment the claim resolves —
+        // NOT at completion time (see rememberZipStreamToken's doc for the
+        // ordering gap that closed). The lookup itself decides "completed"
+        // purely from the row's own terminal state, so a duplicate arriving
+        // anywhere between "the row completed" and any server-side write is
+        // still absorbed: there is no second write left to race.
+        val zipSelToken = s.parameters["selection"]?.firstOrNull()
+        val absorbedTid = if (s.method == Method.GET && zipSelToken != null)
+            recentlyCompletedZipStreamId(zipSelToken, ip) else null
+        val tid = absorbedTid
+            ?: TransferManager.claimOrStartActivePlainDownload(zipName, -1L, ip, peerName, null)
+        if (s.method == Method.GET && zipSelToken != null)
+            rememberZipStreamToken(zipSelToken, ip, tid)
         if (gateKey != null) TransferManager.moveDownloadSlot(gateKey, tid)
-        if (zipHandoff) TransferManager.markHandoffEligible(tid)
-        val zipSettleMs = handoffSettleMs(zipHandoff, tid, 0L)   // live-synthesized archive — size unknown at response time
+        if (absorbedTid == null && zipHandoff) TransferManager.markHandoffEligible(tid)
+        // An absorbed duplicate is the download manager's own redundant
+        // fetch of a delivery that already finished — no interception can
+        // happen on it, so the pre-body settle serves nothing here.
+        val zipSettleMs = if (absorbedTid != null) 0L
+            else handoffSettleMs(zipHandoff, tid, 0L)   // live-synthesized archive — size unknown at response time
         val zipConnToken = handoffConnCounter.incrementAndGet()
         if (zipHandoff && (TransferManager.wasReAwaited(tid) || TransferManager.liveConnectionCount(tid) > 1))
             TransferManager.markHandoffSuperseded(tid, zipConnToken)
@@ -2640,6 +2695,12 @@ document.getElementById('pwd').focus();
                 if (readerOk && ZipStreamDelivery.deliveredFully(zipCompletedCleanly.get(), zipWriterBytes.get(), zipTrack?.bytesRead ?: -1L)) {
                     TransferManager.stampFinalSize(tid, zipTrack?.bytesRead ?: -1L)
                     TransferManager.complete(tid)
+                    // ── PASS 30: no completion-time registration exists ──
+                    // anymore — the token→identity association was written at
+                    // REQUEST time (see the zip branch above), and the absorb
+                    // lookup reads the row's own terminal state. There is no
+                    // post-completion write left to race a concurrent
+                    // duplicate against.
                 } else TransferManager.downloadConnectionAborted(tid)
             }.also { zipTrack = it }).also { r ->
             r.addHeader("Content-Disposition", dispositionAttachment(zipName))
@@ -3347,6 +3408,60 @@ document.getElementById('pwd').focus();
     // the newest (the download manager's confirmed re-request) always
     // survives its own latch.
     private val handoffConnCounter = java.util.concurrent.atomic.AtomicLong(0)
+
+    // ── PASS 29 (duplicate delivery — the zip-stream side) ──────────────────
+    // selection-token → (transfer id, registered-at) for a generated archive
+    // download. The token (minted per POST /zip-stream/select, unique per
+    // logical download) is the archive delivery's own identity: the download
+    // manager's late duplicate GET re-requests the SAME token URL, while a
+    // deliberate new "Download as ZIP" gets a fresh token and must keep its
+    // own row + History record.
+    // ── PASS 30 (race-safe completion registration): the association is ──
+    // written at REQUEST time — the moment the GET's claim resolves — never
+    // at completion time. The Pass-29 shape registered the token only after
+    // complete() had already flipped the row terminal, so a duplicate GET
+    // landing in the gap between "the row completed" and "the token entry
+    // became visible" found no entry, fell through the claim, and minted a
+    // SECOND row for the same logical download — the exact concurrent-request
+    // race this pass closes. With request-time registration the entry exists
+    // for the token's ENTIRE lifetime; the completed-absorb lookup trusts the
+    // ROW's own terminal state (isRowCompleted — live map or terminal memory,
+    // both written inside complete()'s @Synchronized transition) as the single
+    // authority for "this delivery already happened", so there is no ordering
+    // between two server-side writes left to race. While the row is still
+    // ACTIVE the lookup correctly declines (the duplicate attaches through
+    // the ordinary ACTIVE claim path, same identity). The map is bounded by
+    // the token's own ZIP_SELECTION_TTL (an expired token is refused at
+    // source-resolution long before its entry matters) and by the
+    // size+age prune below — no permanent retention, and an expired entry can
+    // never block a new download (a new selection gets a new token).
+    private val recentlyCompletedZipTokens = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    private val ZIP_TOKEN_MEM_MS = 30 * 60_000L   // memory bound only — NOT a dedup window
+
+    /** PASS 29/30: the COMPLETED delivery's identity for THIS exact
+     *  token+client, verified COMPLETED through the row's own terminal state
+     *  (live or terminal memory) — or null, in which case this request takes
+     *  the ordinary claim path (fresh identity, or an ACTIVE attach if the
+     *  original is still streaming). */
+    private fun recentlyCompletedZipStreamId(token: String, ip: String): String? {
+        val e = recentlyCompletedZipTokens["$token|$ip"] ?: return null
+        return if (TransferManager.isRowCompleted(e.first)) e.first else null
+    }
+
+    /** PASS 29/30: associates a token's GET with the identity its claim
+     *  resolved to (idempotent — concurrent GETs for one token all resolve
+     *  to the same row through the @Synchronized claim, so every write says
+     *  the same thing). Bounded map — the prune is a MEMORY bound, never a
+     *  dedup window. */
+    private fun rememberZipStreamToken(token: String, ip: String, tid: String) {
+        val key = "$token|$ip"
+        val now = System.currentTimeMillis()
+        recentlyCompletedZipTokens[key] = tid to now
+        if (recentlyCompletedZipTokens.size > 32) {
+            for ((k, v) in recentlyCompletedZipTokens)
+                if (now - v.second > ZIP_TOKEN_MEM_MS) recentlyCompletedZipTokens.remove(k, v)
+        }
+    }
 
     // ── Download-manager handoff plumbing (enhanced-Safari receive) ──────────
     // How long the FIRST connection of a handoff-flagged download holds back
@@ -10093,16 +10208,24 @@ Write-Host ('Uninstall anytime: '+(Join-Path §dir 'uninstall.cmd'))
 
     fun addToQuickShare(filePath: String?, contentUri: String?, name: String, size: Long,
                         mime: String = "application/octet-stream", targetIps: Set<String>? = null) {
-        val safeName = uniqueQueueName(name)
-        // ── Pass-22 (#4 — repeated sends, re-arm half): a genuinely fresh ──────
-        // queue item under this name resets the once-only re-arm budget for
-        // every peer. The old guard was keyed "(name, ip) re-arms at most
-        // ONCE per process" — correct for one send, but a deliberate RE-send
-        // of the same file inherited the exhausted budget of the send before
-        // it, so the new item's first zero-byte failure never re-armed its
-        // chip: the file sat failed with no self-heal and no chip.
-        qsRearmedKeys.removeAll { it.startsWith("$safeName|") }
-        quickShareQueue.add(QSItem(safeName, filePath, contentUri, size, mime, targetIps = targetIps))
+        // ── PASS 30 (identity integrity): the mint + insert are ATOMIC — two ──
+        // concurrent sends of the same file can never mint the same name —
+        // and the mint consults the identity's whole lifecycle (see
+        // uniqueQueueName), so a fresh send of a just-completed filename
+        // immediately gets its own distinct identity.
+        val safeName: String
+        synchronized(qsMintLock) {
+            safeName = uniqueQueueName(name, targetIps)
+            // ── Pass-22 (#4 — repeated sends, re-arm half): a genuinely fresh ──────
+            // queue item under this name resets the once-only re-arm budget for
+            // every peer. The old guard was keyed "(name, ip) re-arms at most
+            // ONCE per process" — correct for one send, but a deliberate RE-send
+            // of the same file inherited the exhausted budget of the send before
+            // it, so the new item's first zero-byte failure never re-armed its
+            // chip: the file sat failed with no self-heal and no chip.
+            qsRearmedKeys.removeAll { it.startsWith("$safeName|") }
+            quickShareQueue.add(QSItem(safeName, filePath, contentUri, size, mime, targetIps = targetIps))
+        }
         preRegisterQuickShareSends(safeName, filePath, size, targetIps)
         stateVersion.incrementAndGet()
     }
@@ -10169,10 +10292,6 @@ Write-Host ('Uninstall anytime: '+(Join-Path §dir 'uninstall.cmd'))
                               // here, so a folder the sender pruned in the Queue still arrived
                               // with every original child inside the archive.
                               excludedChildPaths: Set<String> = emptySet()) {
-        val safeName = uniqueQueueName("$name.zip")
-        // ── Pass-22 (#4): same re-arm-budget reset as the file path above ──────
-        // — a re-sent folder keeps its full self-heal ladder too.
-        qsRearmedKeys.removeAll { it.startsWith("$safeName|") }
         // Pass-33 (#1): a manifest folder's size is KNOWN at staging (the
         // album's aggregate) — report it so web clients, the host's own live
         // rows and the targeted waiting rows all show the real total instead
@@ -10184,11 +10303,20 @@ Write-Host ('Uninstall anytime: '+(Join-Path §dir 'uninstall.cmd'))
         val manifestBytes = childManifest
             ?.filter { com.lumidrop.x.transfer.ChildExclusions.isKept(it.relPath, excludedChildPaths) }
             ?.sumOf { it.size } ?: 0L
-        quickShareQueue.add(QSItem(safeName, null, null,
-            manifestBytes, "application/zip",
-            folderUri = folderUriString, folderPath = folderPath, targetIps = targetIps,
-            childManifest = childManifest, includeHiddenChildren = includeHiddenChildren,
-            excludedChildPaths = excludedChildPaths))
+        // PASS 30: atomic mint + insert with the full-lifecycle collision
+        // scope (see uniqueQueueName's own doc).
+        val safeName: String
+        synchronized(qsMintLock) {
+            safeName = uniqueQueueName("$name.zip", targetIps)
+            // ── Pass-22 (#4): same re-arm-budget reset as the file path above ──────
+            // — a re-sent folder keeps its full self-heal ladder too.
+            qsRearmedKeys.removeAll { it.startsWith("$safeName|") }
+            quickShareQueue.add(QSItem(safeName, null, null,
+                manifestBytes, "application/zip",
+                folderUri = folderUriString, folderPath = folderPath, targetIps = targetIps,
+                childManifest = childManifest, includeHiddenChildren = includeHiddenChildren,
+                excludedChildPaths = excludedChildPaths))
+        }
         // Pass-3 (R14): a targeted folder send pre-registers its waiting row
         // too (the manifest total when it is known; otherwise the classic
         // unknown-until-streamed -1).
@@ -10212,11 +10340,6 @@ Write-Host ('Uninstall anytime: '+(Join-Path §dir 'uninstall.cmd'))
         // one send agree on the archive's name and contents.
         val usable = com.lumidrop.x.transfer.usableZipBatchItems(batch)
         if (usable.isEmpty()) return
-        val zipName = uniqueQueueName(com.lumidrop.x.transfer.zipBatchFileName(usable))
-        // ── Pass-22 (#4): a genuinely fresh queue item under this name resets ──
-        // the once-only re-arm budget for every peer (same as the file/folder
-        // paths above), so a re-sent batch keeps its full self-heal ladder.
-        qsRearmedKeys.removeAll { it.startsWith("$zipName|") }
         // The chip's displayed size: the batch's CONTENT size when every
         // member's size is already known, else 0 ("unknown") — the same
         // honesty rule the folder path above applies to physical folders.
@@ -10224,8 +10347,18 @@ Write-Host ('Uninstall anytime: '+(Join-Path §dir 'uninstall.cmd'))
         // is genuinely unknowable before it is streamed — NO_COMPRESSION
         // makes them near-identical, but near-identical is not identical).
         val chipSize = zipBatchKnownContentBytes(usable)
-        quickShareQueue.add(QSItem(zipName, null, null, chipSize, "application/zip",
-            targetIps = targetIps, zipBatch = usable))
+        // PASS 30: atomic mint + insert with the full-lifecycle collision
+        // scope (see uniqueQueueName's own doc).
+        val zipName: String
+        synchronized(qsMintLock) {
+            zipName = uniqueQueueName(com.lumidrop.x.transfer.zipBatchFileName(usable), targetIps)
+            // ── Pass-22 (#4): a genuinely fresh queue item under this name resets ──
+            // the once-only re-arm budget for every peer (same as the file/folder
+            // paths above), so a re-sent batch keeps its full self-heal ladder.
+            qsRearmedKeys.removeAll { it.startsWith("$zipName|") }
+            quickShareQueue.add(QSItem(zipName, null, null, chipSize, "application/zip",
+                targetIps = targetIps, zipBatch = usable))
+        }
         // FINAL PASS 4 (§2): zipStream=true — see preRegisterQuickShareSends.
         preRegisterQuickShareSends(zipName, null, -1L, targetIps, zipStream = true)
         stateVersion.incrementAndGet()
@@ -10264,9 +10397,14 @@ Write-Host ('Uninstall anytime: '+(Join-Path §dir 'uninstall.cmd'))
         // the ACTUAL content (the same derivation the staged half uses), so
         // the live row, the browser's offer and the native-push filename all
         // describe what the message IS instead of the generic "Text message".
-        val safeName = uniqueQueueName(textPreviewTitle(text))
-        quickShareQueue.add(QSItem(safeName, null, null, text.toByteArray(Charsets.UTF_8).size.toLong(),
-            "text/plain", targetIps = targetIps, textContent = text))
+        // PASS 30: atomic mint + insert (same discipline as the file/folder/
+        // zip-batch paths — text names are live identities too).
+        val safeName: String
+        synchronized(qsMintLock) {
+            safeName = uniqueQueueName(textPreviewTitle(text), targetIps)
+            quickShareQueue.add(QSItem(safeName, null, null, text.toByteArray(Charsets.UTF_8).size.toLong(),
+                "text/plain", targetIps = targetIps, textContent = text))
+        }
         stateVersion.incrementAndGet()
         // ── FINAL PASS 4 (§9 — text joins the normal Active-tab lifecycle) ──
         // A TARGETED text now pre-registers one PENDING row per browser —
@@ -11203,16 +11341,72 @@ Write-Host ('Uninstall anytime: '+(Join-Path §dir 'uninstall.cmd'))
      * items mark a target IP "consumed" the instant a download is requested
      * (see apiQSDl above), not on successful completion, so a transfer that
      * failed partway through is already marked delivered and won't naturally
-     * reappear in that client's own queue view. This undoes exactly that,
-     * without touching anything else about the already-finalized Phase 6/8
-     * queue behaviour: it un-marks this one IP as having consumed the item,
-     * and restores the item to the live queue if it had been removed because
-     * every other target had already consumed it.
+     * reappear in that client's own queue view. PASS 30 split the re-offer in
+     * two: while a terminal ROW identity for this exact (name, peer) still
+     * exists, the re-offer is a FRESH queue item under a freshly minted,
+     * collision-checked name (a genuinely new attempt — never a name the
+     * duplicate absorb could swallow or the re-open paths could resurrect);
+     * with no live row identity it keeps the classic Phase 6/8 behaviour —
+     * it un-marks this one IP as having consumed the item, and restores the
+     * item to the live queue if it had been removed because every other
+     * target had already consumed it.
      */
+    // PASS 30: a Resend's fresh item per (original name, ip) — makes a
+    // double-tapped Resend idempotent (the still-pending derived offer is
+    // not duplicated) without ever blocking a genuinely new derivation.
+    private val qsResendDerivations = ConcurrentHashMap<String, String>()
+
     fun retryQuickShareForIp(itemName: String, ip: String): Boolean {
-        var item = quickShareQueue.firstOrNull { it.name == itemName }
-        if (item == null) item = inFlightQS[itemName]?.first
-        if (item == null) return false
+        val item = quickShareQueue.firstOrNull { it.name == itemName }
+            ?: inFlightQS[itemName]?.first ?: return false
+        // Still offered to this peer (never consumed) — the chip is already
+        // there; nothing to do.
+        if (ip !in item.consumedByIps) return true
+
+        // ── PASS 30 (transfer-identity integrity): when a terminal row ──
+        // identity for THIS exact (name, peer) still exists in the row
+        // lifecycle (a completed row inside the Pass-29 duplicate-absorb
+        // window, or a FAILED/CANCELLED row its re-open paths can still
+        // claim), the OLD same-item un-consume handed the receiver the SAME
+        // name — and a Resend is then swallowed by the duplicate absorb
+        // (nothing visibly delivered) or resurrected into the old row's
+        // identity. A Resend/Retry is a genuinely NEW user-authorized
+        // attempt: offer a FRESH item (a name re-minted through the
+        // full-lifecycle collision check, a fresh addedAt that is provably
+        // newer than any cancel tombstone) carrying the exact same payload,
+        // targeted at exactly this peer. The original item is left untouched
+        // — its consumed mark for this ip keeps it hidden here, and any other
+        // peers' pending offer keeps working from it.
+        if (TransferManager.qsIdentityInUse(itemName, setOf(ip))) {
+            val dkey = "$itemName|$ip"
+            val derived = qsResendDerivations[dkey]
+            if (derived != null) {
+                val stillOffered = quickShareQueue.firstOrNull { it.name == derived }
+                if (stillOffered != null && ip !in stillOffered.consumedByIps) return true
+                qsResendDerivations.remove(dkey)
+            }
+            val fresh: QSItem
+            synchronized(qsMintLock) {
+                val nm = uniqueQueueName(item.name, setOf(ip))
+                // A genuinely fresh item resets its self-heal budget, exactly
+                // like every other enqueue site.
+                qsRearmedKeys.removeAll { it.startsWith("$nm|") }
+                fresh = QSItem(nm, item.filePath, item.contentUri, item.size, item.mime,
+                    folderUri = item.folderUri, folderPath = item.folderPath, targetIps = setOf(ip),
+                    textContent = item.textContent, childManifest = item.childManifest,
+                    includeHiddenChildren = item.includeHiddenChildren,
+                    excludedChildPaths = item.excludedChildPaths, zipBatch = item.zipBatch)
+                quickShareQueue.add(fresh)
+            }
+            qsResendDerivations[dkey] = fresh.name
+            stateVersion.incrementAndGet()
+            return true
+        }
+
+        // No live row identity for this peer — the classic Phase 6/8
+        // semantics, unchanged: un-marks this one IP as having consumed the
+        // item, and restores it to the live queue if it had been removed
+        // because every other target had already consumed it.
         item.consumedByIps.remove(ip)
         if (!quickShareQueue.contains(item)) quickShareQueue.add(item)
         stateVersion.incrementAndGet()

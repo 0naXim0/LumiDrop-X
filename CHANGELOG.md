@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.8 — version code 99
+
+- Published Production Pass 33.
+- Removed the repetitive “Opening your configured folder” popup on successful Files visits in specific-folder mode.
+- Preserved honest fallback announcements when the configured folder cannot be reached.
+- Added pure opening-announcement decisions and Pass-33 regression coverage.
+- Preserved the official signing identity and increased the version code for seamless updates from v1.0.7.
+
 ## 1.0.7 — version code 98
 
 - Published Production Final Pass 28.

@@ -72,16 +72,38 @@ object AppPrewarm {
             // StorageManager binder warm-up (the sheet's volume switcher and
             // every storage-availability check go through it).
             try { ExternalVolumes.mounted(app) } catch (e: Exception) { /* best-effort */ }
-            // The Files sheet's root listing, into the process-level cache —
-            // the single biggest first-open win (cold dentry walks are the
-            // slowest of the stack on f2fs/ext4 with many top-level dirs).
-            try { prewarmFilesSheetCache() } catch (e: Exception) { /* best-effort */ }
+            // ── PASS 31 (first-open performance — ORDER): the steps are now ──
+            // sequenced by how soon the user's first interaction needs them.
+            // The Files sheet's critical path (its opening resolution + first
+            // listing) is all QUICK stat/listFiles work and lands FIRST; the
+            // MediaStore warm-ups (the Music/Media sheets' first frames)
+            // follow; the whole-storage SEARCH-INDEX walk — by far the
+            // heaviest step (a 25,000-entry traversal of the storage) —
+            // moved LAST. It previously ran before the MediaStore queries,
+            // so a user tapping Files within the first seconds after launch
+            // raced the index walk's I/O for the very dentry cache the sheet
+            // needed — the exact "first open feels laggy" report. Now nothing
+            // heavy competes with the Files open; the index is only on the
+            // first SEARCH's critical path, which comes much later.
+            // The Files sheet's opening target + root listing, into the
+            // process-level cache — the single biggest first-open win (cold
+            // dentry walks are the slowest of the stack on f2fs/ext4 with
+            // many top-level dirs), now warming the directory the next open
+            // will actually resolve to, not just the root.
+            try { prewarmFilesSheetCache(app) } catch (e: Exception) { /* best-effort */ }
+            // MediaStore: images+videos and audio, one query each. The
+            // provider process spin-up and database open are the dominant
+            // first-query costs; a warm provider serves the sheets' own
+            // fresh queries fast.
+            try { MediaLibrary.query(app, MediaTypeFilter.ALL) } catch (e: Exception) { /* best-effort */ }
+            try { MediaLibrary.queryAudio(app) } catch (e: Exception) { /* best-effort */ }
             // ── GOAT-PASS 4 (§2 — first-query speed): the whole-storage search ──
             // index is built HERE, at start-up, in the background — the
             // Files sheet's search is whole-storage again (one unified
             // experience), and its FIRST query lands on a resident index
             // instead of paying the inline "Indexing…" build. The engine's
             // own one-walk / 25k-entry / 60k-queue discipline bounds this.
+            // PASS 31: this runs LAST (see the ordering note above).
             try {
                 val root = try {
                     @Suppress("DEPRECATION")
@@ -89,12 +111,6 @@ object AppPrewarm {
                 } catch (e: Exception) { null }
                 if (root != null) com.lumidrop.x.ui.RecursiveFileSearchAccess.prewarm(root)
             } catch (e: Exception) { /* best-effort */ }
-            // MediaStore: images+videos and audio, one query each. The
-            // provider process spin-up and database open are the dominant
-            // first-query costs; a warm provider serves the sheets' own
-            // fresh queries fast.
-            try { MediaLibrary.query(app, MediaTypeFilter.ALL) } catch (e: Exception) { /* best-effort */ }
-            try { MediaLibrary.queryAudio(app) } catch (e: Exception) { /* best-effort */ }
         }
     }
 }

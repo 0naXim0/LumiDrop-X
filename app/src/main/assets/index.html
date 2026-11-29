@@ -1410,6 +1410,26 @@ body:not(.sb-full) .store-track{margin-bottom:0}
    overlay). Still below the legacy receive viewer (99990) and the
    connection gate (99999). */
 .text-ov{z-index:10050}
+/* ── PASS 32: the tier-3 manual-copy overlay — the last-resort copy ──
+   surface (see _copyManualOverlay). Sits ABOVE the text popup (10050) and
+   the transfer dock (10000) because it opens ON TOP of the very popup
+   whose Copy button was denied; still below the legacy receive viewer and
+   the connection gate. Visual language matches the doc viewer / text
+   popup cards; the field is a plain selectable readonly textarea — no
+   transforms anywhere near it (old WebKit selects erratically inside
+   transformed containers). */
+.copy-man-ov{z-index:10100}
+/* The card DROPS the translateZ(0) rounded-clip fix on purpose: this
+   surface exists for legacy WebKit, where text selection inside a
+   transformed container is erratic — selection reliability outranks the
+   cosmetic corner clip. */
+.copy-man-card{-webkit-transform:none;transform:none}
+.copy-man-hint{padding:0 16px;-webkit-flex-shrink:0;flex-shrink:0;font-size:12.5px;line-height:1.5;color:var(--txt3)}
+.copy-man-body{display:block}
+.copy-man-ta{display:block;width:100%;min-height:150px;max-height:44vh;resize:none;
+  border:1px solid var(--bdr);border-radius:var(--r);background:var(--bg3);color:var(--txt);
+  font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;padding:10px 12px;
+  -webkit-user-select:text;user-select:text;-webkit-touch-callout:default}
 .dlg-card{background:var(--bg2);border-radius:var(--r2);padding:20px 22px;
   width:310px;max-width:90vw;border:1px solid var(--bdr)}
 .dlg-title{font-size:15px;font-weight:600;margin-bottom:7px}
@@ -2111,6 +2131,32 @@ html[data-boot="pending"] #bootPendingOv{display:-webkit-flex!important;display:
     <div class="text-transfer-footer">
       <button class="text-transfer-btn ghost" onclick="downloadTextPopup()"><span id="textPopupDlIco"></span> Download</button>
       <button class="text-transfer-btn primary" id="textPopupCopyBtn" onclick="copyTextPopup()"><span id="textPopupCopyIco"></span> Copy</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── PASS 32: the tier-3 manual-copy overlay (see _copyManualOverlay). ──
+     The last-resort copy surface for engines that deny BOTH the Clipboard
+     API and execCommand('copy') — locked-down WebViews, kiosk browsers,
+     ancient engines. The text opens FULLY SELECTED in a readonly field, so
+     copying is always the platform's own native gesture: long-press → Copy
+     on iPhone/iPad (selection handles already active), Ctrl/⌘+C on
+     desktop (the selection is live). Opened only when both programmatic
+     tiers were denied; every ordinary device never sees it. -->
+<div id="copyManOv" class="dlg-ov copy-man-ov hid" onclick="if(event.target===this)_copyManualClose()">
+  <div class="doc-viewer-card copy-man-card">
+    <div class="doc-viewer-hdr">
+      <span class="doc-viewer-title">Copy manually</span>
+      <div class="doc-viewer-actions">
+        <button class="ap-close" onclick="_copyManualClose()">&#x2715;</button>
+      </div>
+    </div>
+    <div class="copy-man-hint">This browser blocked automatic copying. The text below is already selected &#x2014; use your system&#x2019;s Copy (long-press on iPhone/iPad, Ctrl or &#x2318;+C on desktop).</div>
+    <div class="doc-viewer-body copy-man-body">
+      <textarea id="copyManTa" class="copy-man-ta" readonly spellcheck="false"></textarea>
+    </div>
+    <div class="text-transfer-footer">
+      <button class="text-transfer-btn primary" onclick="_copyManualClose()">Done</button>
     </div>
   </div>
 </div>
@@ -4415,6 +4461,12 @@ document.addEventListener('keydown',function(e){
     if(dv&&!dv.classList.contains('hid')){closeDocViewer();return;}
     var tp=document.getElementById('textPopupOv');
     if(tp&&!tp.classList.contains('hid')){closeTextPopup();return;}
+    // PASS 32: the tier-3 manual-copy overlay sits ABOVE the text popup,
+    // so it must be closable BEFORE it in the chain (note: while focus is
+    // inside its textarea, the field guard above still returns first —
+    // the same every other field respects).
+    var cm=document.getElementById('copyManOv');
+    if(cm&&!cm.classList.contains('hid')){_copyManualClose();return;}
     var st=document.getElementById('settingsOv');
     if(st&&!st.classList.contains('hid')){closeSettings();return;}
     var sb=document.getElementById('sidebar');
@@ -7579,6 +7631,29 @@ var _QS_PUMP_FULL_RELEASE_MS=8000;    // full-progress-with-no-terminal grace be
 var _QS_PUMP_STALE_STATE_MS=3000;     // no snapshot for this long while work remains -> fetch state
 var _qsPumpPollAt=0;                  // throttle stamp for the backstop fetches
 var _lastQStateAtMs=0;                // set by handleQState on every applied snapshot (both transports)
+// ── PASS 30 (network-interruption resilience — the channel-liveness rule) ──
+// A receiving pump may only take IRREVERSIBLE decisions (releasing a slot,
+// re-firing a dispatch, refilling the queue) while the state channel is
+// FRESH — a snapshot of ANY kind has landed within this window. The 12-video
+// Wi-Fi interruption repro: the moment the laptop dropped off the network,
+// every row lookup read the LAST pre-outage snapshot (frozen, increasingly
+// false data) while the pump kept deciding on it — an rq:false row read as
+// a "swallowed dispatch" after 8s, the next <a> fired into a dead network,
+// burned through, and the whole authorized batch was consumed for nothing;
+// the server-side sweeps then finalized the orphaned Waiting rows Failed and
+// nothing ever recovered. While the channel is stale the pumps now HOLD:
+// no slot releases, no re-fires, no refills — the queue, the slots and the
+// batch's order all survive the outage untouched. The stale-state fetch
+// backstops below keep probing, so a merely-quiet (healthy) connection
+// refreshes itself and resumes, while a genuinely dead one stays held until
+// the first post-reconnect snapshot lands — at which point the bounded
+// RECONCILIATION below re-fires exactly the dispatches that provably never
+// arrived (rq:false / zero-byte failed), in the original order, once per
+// item per outage.
+var _DL_PUMP_CHANNEL_STALE_MS=4000;  // beyond this with no snapshot: every row read is stale data
+function _stateChannelFresh(){return (Date.now()-_lastQStateAtMs)<_DL_PUMP_CHANNEL_STALE_MS;}
+var _qsPumpSawOutage=false;           // work existed while the channel was dead (the reconcile latch)
+var _qsPumpReconciled={};             // name -> true — this item's outage re-fire already happened
 var _qsPumpQueue=[];                  // [{name,url,isFolder}] in dispatch order
 var _qsPumpSlots={};                  // name -> {at: ms, done: bool} — one entry per in-flight dispatch
 var _qsPumpHeld={};                   // Pass-22: name -> {url,isFolder} — paused-before-dispatch items, held out of the queue
@@ -7633,6 +7708,31 @@ function _qsPumpActiveCount(){
 function _qsPumpTick(){
   if(_legacyIOS)return;                  // the legacy pump owns dispatch on that platform
   var now=Date.now(),k,row;
+  // ── PASS 30 (network-interruption resilience — the channel-liveness rule): ──
+  // while NO snapshot has landed inside the freshness window, every row read
+  // below would be stale pre-outage data — the pump takes NO decision on it
+  // (no slot release, no re-fire, no refill, no watcher action, no pause
+  // bookkeeping): the queue, the slots, the holds and the batch's original
+  // order all survive the outage untouched, and nothing is dispatched into a
+  // dead network. The outage latch arms so the first FRESH tick runs the
+  // bounded reconciliation (see _qsPumpReconcile); the stale-state fetch and
+  // the ticker stay armed, so a merely QUIET (healthy) connection refreshes
+  // itself and resumes exactly as before, while a genuinely dead one stays
+  // held until the first post-reconnect snapshot lands.
+  if(!_stateChannelFresh()){
+    if(_qsPumpQueue.length>0||_qsPumpActiveCount()>0||_qsPumpHeldCount()>0||_qsPumpResumeCount()>0||_qsPumpSawPausedCount()>0){
+      _qsPumpSawOutage=true;
+      if(_lastQStateAtMs&&now-_lastQStateAtMs>_QS_PUMP_STALE_STATE_MS&&now-_qsPumpPollAt>2500){
+        _qsPumpPollAt=now;
+        try{
+          xhrGet('/api/qstate').then(function(d2){handleQState(d2);}).catch(function(){});
+        }catch(e3){}
+      }
+      if(!_qsPumpWatch)_qsPumpWatch=setTimeout(function(){_qsPumpWatch=null;_qsPumpTick();},1200);
+    }
+    return;
+  }
+  if(_qsPumpSawOutage){_qsPumpSawOutage=false;try{_qsPumpReconcile();}catch(e0){}}
   // (0) ── Pass-22 (#3 — a paused row never wedges the window) ─────────────
   // A deliberately paused row is not a batch turn: its resume belongs to the
   // download manager's own re-request (or the host's Resume tap), NOT to a
@@ -7822,7 +7922,7 @@ function _qsPumpTick(){
       // DM's request lands.
     }
   }
-  for(k in _qsPumpSlots){if(_qsPumpSlots[k].done)delete _qsPumpSlots[k];}
+  for(k in _qsPumpSlots){if(_qsPumpSlots[k].done){delete _qsPumpSlots[k];delete _qsPumpReconciled[k];}}
   // (2) Refill free slots strictly in queue order.
   while(_qsPumpQueue.length>0&&_qsPumpActiveCount()<QS_PUMP_WINDOW){
     var nxt=_qsPumpQueue.shift();
@@ -7852,6 +7952,39 @@ function _qsPumpTick(){
     }
   }
 }
+// ── PASS 30 (reconnection reconciliation — the QS pump) ────────────────────
+// The first FRESH tick after an outage re-fires exactly the dispatches whose
+// request provably never arrived: a row still pending with rq===false and
+// zero bytes (the <a> died with the network — no browser retries a dead
+// click by itself), or a row the host's outage sweeps finalized FAILED at
+// zero bytes (nothing was ever delivered — a re-fire is a safe CONTINUATION
+// of the user-authorized batch, never a duplicate). A failed row WITH bytes
+// rests resumable: the download manager owns its continuation, and a fresh
+// from-zero dispatch beside its partial would be the duplicate-download
+// defect. ONE re-fire per item per outage episode (the reconciled flag
+// clears with the slot); the re-fire re-enters through the ordinary
+// front-of-queue dispatch, so the one-at-a-time window and the original
+// order both hold.
+function _qsPumpReconcile(){
+  var refired=0,k,row;
+  for(k in _qsPumpSlots){
+    var st=_qsPumpSlots[k];
+    if(st.done)continue;
+    row=_qsPumpFindRow(k);
+    if(!row)continue;
+    var zeroPending=(row.state==='pending'&&row.rq===false&&(row.received||0)===0);
+    var zeroFailed=(row.state==='failed'&&(row.received||0)===0);
+    if((zeroPending||zeroFailed)&&!_qsPumpReconciled[k]){
+      _qsPumpReconciled[k]=true;
+      delete _qsPumpSlots[k];   // remove NOW so the re-enqueue's in-flight guard accepts it (the reconciled flag persists for the episode and clears with the NEW slot's own resolution)
+      _qsPumpEnqueue(k,'/api/qs/dl?n='+enc(k),false,true);
+      refired++;
+    }
+  }
+  if(refired){
+    try{console.info('QS pump: network recovered — re-fired '+refired+' interrupted dispatch(es) from the authorized batch, in original order');}catch(e2){}
+  }
+}
 function _qsPumpHeldCount(){
   var n=0;
   for(var kk in _qsPumpHeld){n++;}
@@ -7873,6 +8006,14 @@ var _dlPumpSlots={};                  // url -> {at:ms,done:bool,name:...}
 var _dlPumpHeld={};                   // Pass-22: paused-before-dispatch items
 var _dlPumpRetry={};                  // url -> tries (bounded zero-byte re-fire)
 var _dlPumpWatch=null;                // fallback ticker
+// ── PASS 30 (network-interruption resilience): the outage latch + the ──
+// one-per-item re-fire budget for the reconnection reconciliation (see
+// _dlPumpReconcile). The reconciled flag's lifetime is tied to its slot —
+// it clears when the slot resolves, so a later, genuinely new batch that
+// includes the same file gets a fresh budget.
+var _dlPumpSawOutage=false;
+var _dlPumpReconciled={};             // url -> true — this item's outage re-fire already happened
+var _dlPumpPollAt=0;                  // throttle stamp for the stale-state fetch backstop
 var _DL_PUMP_WINDOW=1;                // matches the host gate's pinned 1
 var _DL_PUMP_SWALLOWED_MS=8000;       // rq===false → the browser dropped it
 var _DL_PUMP_PENDING_RELEASE_MS=300000;  // rq true, gate-parked (legit wait)
@@ -7903,6 +8044,33 @@ function _dlPumpActiveCount(){
 function _dlPumpTick(){
   if(_legacyIOS)return;                  // the legacy receive pump owns dispatch there
   var now=Date.now(),k,row;
+  // ── PASS 30 (network-interruption resilience — the channel-liveness rule): ──
+  // the plain-download twin of the QS pump's gate (see _qsPumpTick's own
+  // doc). While no snapshot has landed inside the freshness window, every
+  // row read below would be stale pre-outage data — the exact condition
+  // that burned the 12-video authorized batch: an rq:false row read as a
+  // "swallowed dispatch" after 8s, the next <a> fired into a dead network,
+  // and the pump consumed the whole queue for nothing while the host's
+  // sweeps finalized the orphaned Waiting rows Failed. While stale: NO
+  // slot release, NO re-fire, NO refill — the queue, the slots and the
+  // original order survive; the outage latch arms for the reconciliation;
+  // the stale-state fetch (the DL pump's own backstop, mirroring the QS
+  // pump's) and the ticker stay armed, so a healthy-but-quiet connection
+  // refreshes and resumes on its own.
+  if(!_stateChannelFresh()){
+    if(_dlPumpQ.length>0||_dlPumpActiveCount()>0||(function(){var n=0;for(var h in _dlPumpHeld)n++;return n;})()>0){
+      _dlPumpSawOutage=true;
+      if(_lastQStateAtMs&&now-_lastQStateAtMs>_QS_PUMP_STALE_STATE_MS&&now-_dlPumpPollAt>2500){
+        _dlPumpPollAt=now;
+        try{
+          xhrGet('/api/qstate').then(function(d2){handleQState(d2);}).catch(function(){});
+        }catch(e3){}
+      }
+      if(!_dlPumpWatch)_dlPumpWatch=setTimeout(function(){_dlPumpWatch=null;_dlPumpTick();},1200);
+    }
+    return;
+  }
+  if(_dlPumpSawOutage){_dlPumpSawOutage=false;try{_dlPumpReconcile();}catch(e0){}}
   // (0) a paused dispatched row is not a batch turn — release its slot
   // (the pause parks the server-side request; its resume belongs to the
   // host's Resume / the DM's own re-request, never a fresh dispatch).
@@ -7969,7 +8137,7 @@ function _dlPumpTick(){
       st.done=true;
     }
   }
-  for(k in _dlPumpSlots){if(_dlPumpSlots[k].done)delete _dlPumpSlots[k];}
+  for(k in _dlPumpSlots){if(_dlPumpSlots[k].done){delete _dlPumpSlots[k];delete _dlPumpReconciled[k];}}
   // (2) refill strictly in queue order.
   while(_dlPumpQ.length>0&&_dlPumpActiveCount()<_DL_PUMP_WINDOW){
     var nxt=_dlPumpQ.shift();
@@ -7987,6 +8155,38 @@ function _dlPumpTick(){
   }
 }
 function _dlPumpTickSoon(){if(!_dlPumpWatch)_dlPumpWatch=setTimeout(function(){_dlPumpWatch=null;_dlPumpTick();},1200);}
+// ── PASS 30 (reconnection reconciliation — the plain-download pump) ────────
+// The plain-download twin of _qsPumpReconcile: the first FRESH tick after an
+// outage re-fires exactly the dispatches whose request provably never
+// arrived (row pending + rq===false + zero bytes — the <a> died with the
+// network; or a row the host's outage sweeps finalized FAILED at zero bytes
+// — nothing was ever delivered, so a re-fire is a safe CONTINUATION of the
+// user-authorized batch, never a duplicate). A failed row WITH bytes rests
+// resumable — the browser's own download manager owns its continuation. ONE
+// re-fire per item per outage episode; the re-fire re-enters through the
+// ordinary front-of-queue dispatch, so the one-at-a-time window and the
+// batch's original order both hold, and every re-dispatch goes through the
+// same browser-native <a download> architecture as always.
+function _dlPumpReconcile(){
+  var refired=0,k,row;
+  for(k in _dlPumpSlots){
+    var st=_dlPumpSlots[k];
+    if(st.done)continue;
+    row=_dlPumpFindRow(st.name);
+    if(!row)continue;
+    var zeroPending=(row.state==='pending'&&row.rq===false&&(row.received||0)===0);
+    var zeroFailed=(row.state==='failed'&&(row.received||0)===0);
+    if((zeroPending||zeroFailed)&&!_dlPumpReconciled[k]){
+      _dlPumpReconciled[k]=true;
+      delete _dlPumpSlots[k];   // remove NOW so the re-enqueue's in-flight guard accepts it (the reconciled flag persists for the episode and clears with the NEW slot's own resolution)
+      _dlPumpEnqueue(k,st.name,true);
+      refired++;
+    }
+  }
+  if(refired){
+    try{console.info('DL pump: network recovered — re-fired '+refired+' interrupted dispatch(es) from the authorized batch, in original order');}catch(e2){}
+  }
+}
 // GOAT-PASS 6 (§3): pending pause-lift watches keep the fallback ticker alive —
 // the watch window must be able to elapse (and fire its re-dispatch) even if
 // no snapshot happens to arrive inside it.
@@ -9067,7 +9267,7 @@ document.addEventListener('click',function(e){
   function overlayOpen(){
     var ids=['lightbox','docViewerOv','textPopupOv','textTransferOv','vidModal',
              'settingsOv','dlgOv','transferOv','pwOv','legacyRecvOv',
-             'bootPendingOv','dropOv'];
+             'bootPendingOv','dropOv','copyManOv'];
     for(var i=0;i<ids.length;i++){
       var el=document.getElementById(ids[i]);
       if(el&&!el.classList.contains('hid'))return true;
@@ -9268,28 +9468,124 @@ function copyDocViewer(){
   _copyTextExact(_docViewerRawText,onCopied);
 }
 function _copyFallback(text,onDone){
+  // ── PASS 32: the legacy copy core, rebuilt around old WebKit's actual ──
+  // contract. The reported device is an iPad 4 (max iOS 10.3), and the old
+  // core failed there for three concrete, well-documented reasons:
+  //  (1) the helper textarea was parked at -9999px — iOS 9/10/11 Safari
+  //      silently denies execCommand('copy') when the selected element is
+  //      far off-screen, so the Copy button did nothing on exactly those
+  //      devices (the #1 legacy-iOS clipboard rule: the element must be
+  //      ON-screen; this is the same shape the battle-tested clipboard
+  //      libraries use for iOS);
+  //  (2) plain .select() does not establish the DOCUMENT selection old iOS
+  //      reads for execCommand — the Range/Selection API does (plus
+  //      setSelectionRange for the desktop engines);
+  //  (3) focusing an editable textarea pops the iOS soft keyboard over
+  //      the sheet — the contentEditable=true + readOnly=true combination
+  //      is the old-iOS trick that keeps the node Range-selectable without
+  //      opening the keyboard.
+  // Everything runs SYNCHRONOUSLY inside the tap's user-gesture window
+  // (iOS only honors execCommand inside a gesture; no timers, no promises
+  // in front of it), the helper is styled fully transparent and behind
+  // everything while still being on-screen and selectable, and the page's
+  // previous focus and selection are restored afterwards — a copy action
+  // must never destroy the caller's own state.
+  var ta=null,prevActive=null,prevRanges=null;
+  var hadCE=null,hadRO=null;
   try{
-    var ta=document.createElement('textarea');
+    ta=document.createElement('textarea');
     ta.value=text;
-    ta.style.position='fixed';ta.style.top='-9999px';ta.style.left='-9999px';
+    try{hadCE=ta.contentEditable;hadRO=ta.readOnly;}catch(e){}
+    // The old-iOS keyboard-avoidance + Range-selectability contract.
+    try{ta.contentEditable=true;}catch(e){}
+    try{ta.readOnly=true;}catch(e){}
+    // ON-screen, invisible, behind everything, and explicitly selectable —
+    // opacity:0 (not display:none, which breaks selection everywhere) and
+    // no inherited user-select:none can ever reach it.
+    ta.style.cssText='position:fixed;top:0;left:0;width:2em;height:2em;padding:0;border:0;outline:0;box-shadow:none;background:transparent;color:transparent;caret-color:transparent;font-size:16px;opacity:0;z-index:-1;-webkit-user-select:text;user-select:text;';
     document.body.appendChild(ta);
-    ta.focus();ta.select();
-    // ── FINAL PASS 4 (§4/§5): execCommand('copy') RETURNS a boolean — a
-    // clipboard the engine denies returns false WITHOUT throwing, and the
-    // old code discarded the result and called onDone() unconditionally:
-    // copyQSText consumed the item and flipped "✓ Copied", and dlAllQS
-    // consumed every text, on a copy that never landed (exactly the
-    // "do not consume if clipboard copying fails" contract both features
-    // promise). onDone now runs ONLY on a true result; a false result is
-    // the same honest error toast the catch path has always shown, and
-    // nothing is consumed.
-    var ok=document.execCommand('copy');
-    document.body.removeChild(ta);
-    if(ok){ if(onDone)onDone(); }
-    else toast('Could not copy — please select and copy manually','err');
+    // Snapshot the caller's focus + selection so it can be fully restored.
+    prevActive=document.activeElement;
+    try{
+      var sel=window.getSelection();prevRanges=[];
+      for(var i=0;i<sel.rangeCount;i++)prevRanges.push(sel.getRangeAt(i).cloneRange());
+    }catch(e){prevRanges=[];}
+    ta.focus();
+    try{ta.select();}catch(e){}
+    // The DOCUMENT selection is what execCommand reads on old iOS —
+    // .select() alone does not put one there.
+    try{
+      var rng=document.createRange();
+      rng.selectNodeContents(ta);
+      var sel2=window.getSelection();
+      sel2.removeAllRanges();
+      sel2.addRange(rng);
+    }catch(e){}
+    try{ta.setSelectionRange(0,Math.max(0,text.length));}catch(e){}
+    var ok=false;
+    try{ok=document.execCommand('copy');}catch(e){ok=false;}
+    // Cleanup: remove the helper, then restore the page's own selection
+    // and focus exactly as they were before the copy.
+    try{document.body.removeChild(ta);}catch(e){}
+    try{ta.contentEditable=hadCE;ta.readOnly=hadRO;}catch(e){}
+    try{
+      var sel3=window.getSelection();sel3.removeAllRanges();
+      for(var j=0;j<prevRanges.length;j++)sel3.addRange(prevRanges[j]);
+    }catch(e){}
+    try{if(prevActive&&prevActive!==document.body&&prevActive.focus)prevActive.focus();}catch(e){}
+    if(ok){ if(onDone)onDone(); return; }
+    // ── Tier 3 — the universal manual fallback: both programmatic tiers ──
+    // denied (some locked-down WebViews/engines refuse execCommand even
+    // inside a genuine gesture). Never a dead-end error: the text appears
+    // pre-selected in its own surface, so the platform's native Copy
+    // affordance (long-press on iPhone/iPad, Ctrl/⌘+C on desktop) always
+    // works on EVERY device — that is the "no copy dead end anywhere"
+    // guarantee this pass is for.
+    _copyManualOverlay(text);
   }catch(e){
-    toast('Could not copy — please select and copy manually','err');
+    if(ta&&ta.parentNode){try{ta.parentNode.removeChild(ta);}catch(e2){}}
+    try{if(prevRanges&&prevRanges.length){
+      var sel4=window.getSelection();sel4.removeAllRanges();
+      for(var k=0;k<prevRanges.length;k++)sel4.addRange(prevRanges[k]);
+    }}catch(e2){}
+    _copyManualOverlay(text);
   }
+}
+// ── PASS 32: the tier-3 manual-copy overlay — the last-resort copy ──
+// surface for engines that deny both the Clipboard API and execCommand
+// (locked-down WebViews, kiosk browsers, ancient engines). The text is
+// presented in a selectable readonly field with its ENTIRE content
+// selected on open, so copying is always the platform's own native
+// gesture: long-press → Copy on iOS (selection handles already active),
+// Ctrl/⌘+C on desktop (the selection is live). Deliberately plain
+// fixed-position markup with no transforms — old WebKit's text selection
+// is erratic inside transformed containers (the same discipline the text
+// popup and doc viewer already follow for exactly this reason).
+function _copyManualOverlay(text){
+  try{
+    var ov=document.getElementById('copyManOv');
+    if(!ov)return;
+    var ta=document.getElementById('copyManTa');
+    if(!ta)return;
+    ta.value=text||'';
+    ov.classList.remove('hid');
+    // Select the whole text AFTER the element is visible and laid out —
+    // old iOS only establishes a selectable range on a rendered element.
+    try{
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0,Math.max(0,(text||'').length));
+    }catch(e){}
+  }catch(e){}
+}
+function _copyManualClose(){
+  var ov=document.getElementById('copyManOv');
+  if(ov)ov.classList.add('hid');
+  // The selection inside the closed overlay must not linger over the page.
+  try{
+    var sel=window.getSelection();
+    if(sel&&sel.rangeCount)sel.removeAllRanges();
+  }catch(e){}
 }
 // ═══════════════════════════════════════════════
 // PLAY WITH — External player deep links (mobile protocols + Windows native)

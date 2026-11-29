@@ -221,6 +221,51 @@ object SettingsManager {
         if (path == null) edit(ctx) { remove("files_last_dir") } else edit(ctx) { putString("files_last_dir", path) }
     }
 
+    // ── PASS 31: the per-sheet OPENING MODES — "last" (the existing Remember ──
+    // Last Opened behaviour, the fresh-install default) and "specific" (a
+    // user-chosen starting directory). TWO STRICTLY INDEPENDENT key families:
+    // every Files key below is namespaced "files_…", every Music key
+    // "music_…" — no value, key or helper is shared between the sheets, so
+    // neither sheet's configuration can ever modify the other's (the
+    // cross-contamination this pass exists to prevent). The Files mode string
+    // is deliberately NULLABLE: null means "the user never touched the Pass-31
+    // mode picker", in which case the sheet resolves through the legacy keys
+    // above exactly as it always did (remember-on → the remembered directory,
+    // remember-off → the storage root) — an existing installation's stored
+    // behaviour and directories are preserved verbatim by construction, and
+    // only an explicit mode choice ever writes the new keys. The Music mode
+    // has no legacy: its absent value reads "last" (the fresh-install default
+    // the spec demands; with no remembered scope yet, "last" opens the sheet
+    // exactly where it always opened — the folder list).
+    fun getFilesOpenMode(ctx: Context): String? = prefs(ctx).getString("files_open_mode", null)
+    fun setFilesOpenMode(ctx: Context, v: String?) {
+        if (v == null) edit(ctx) { remove("files_open_mode") } else edit(ctx) { putString("files_open_mode", v) }
+    }
+    /** The Files sheet's configured specific directory (a plain absolute
+     *  path — this app browses by java.io.File under MANAGE_EXTERNAL_STORAGE,
+     *  so no per-directory SAF grant needs persisting; nothing but an
+     *  explicit user choice ever writes this). */
+    fun getFilesSpecificDir(ctx: Context): String? = prefs(ctx).getString("files_specific_dir", null)
+    fun setFilesSpecificDir(ctx: Context, path: String?) {
+        if (path == null) edit(ctx) { remove("files_specific_dir") } else edit(ctx) { putString("files_specific_dir", path) }
+    }
+    // The Music sheet's remembering scope: "" = the folder list, the
+    // All-Tracks sentinel, or one audio folder's path. Written by Music's
+    // own open() while the sheet is in Remember mode; never while a specific
+    // directory is configured (the remembered value then keeps reflecting
+    // Remember-mode browsing, so switching back resumes where the user last
+    // was in THAT mode).
+    fun getLastMusicDir(ctx: Context): String? = prefs(ctx).getString("music_last_dir", null)
+    fun setLastMusicDir(ctx: Context, scope: String?) {
+        if (scope == null) edit(ctx) { remove("music_last_dir") } else edit(ctx) { putString("music_last_dir", scope) }
+    }
+    fun getMusicOpenMode(ctx: Context): String = prefs(ctx).getString("music_open_mode", "last") ?: "last"
+    fun setMusicOpenMode(ctx: Context, v: String) = edit(ctx) { putString("music_open_mode", v) }
+    fun getMusicSpecificDir(ctx: Context): String? = prefs(ctx).getString("music_specific_dir", null)
+    fun setMusicSpecificDir(ctx: Context, path: String?) {
+        if (path == null) edit(ctx) { remove("music_specific_dir") } else edit(ctx) { putString("music_specific_dir", path) }
+    }
+
     // ── Pass-44 (§7): PINNED FILES-SHEET ITEMS. A pin is a pure DISPLAY
     // preference keyed by absolute path: pinned entries float to the top of
     // their own directory (the directory where the pin was applied — a pin

@@ -5056,6 +5056,21 @@ class SendFragment : Fragment() {
         // surface with a hairline border. No checkbox anywhere — the entire
         // container IS the toggle, which also makes the tap target bigger
         // and the state impossible to miss.
+        // ── PASS 29 (first-click reliability): the live updater owns a KEYED ──
+        // registry of row views and NEVER detaches the whole tree on a tick.
+        // The old updater rebuilt every row on any device-set or label change
+        // (and unconditionally on its FIRST tick — the signature started
+        // empty while the initial rows were built outside it), so a tap that
+        // happened to be in flight across a rebuild was CANCELLED by Android
+        // (the pressed view was detached before finger-up: no click, the
+        // device stayed selected, the second tap "finally" worked — the exact
+        // reported "the first click sometimes doesn't register"). Rows are
+        // now added, removed, relabeled and reordered DIFFERENTIALLY: a
+        // steady tick performs zero view-tree writes, a genuine device change
+        // only touches the rows that actually changed, and no press is ever
+        // cancelled by list maintenance it cannot see.
+        val rowViews = HashMap<String, LinearLayout>()
+        val rowBinders = HashMap<String, (TargetRow) -> Unit>()
         fun addDeviceRow(row: TargetRow) {
             val isNative = row.key.isNative
             // ── Pass-15 (compact professional rows): the pass-14 row was a ──
@@ -5160,6 +5175,19 @@ class SendFragment : Fragment() {
                 refreshSendToTitle()
             }
             listContainer.addView(sel)
+            // PASS 29: register the row in the keyed registry — the live
+            // updater relabels THIS view in place (see the poller) instead
+            // of rebuilding the list around it.
+            rowViews[row.key.id] = sel
+            rowBinders[row.key.id] = { fresh: TargetRow ->
+                // Only the two label lines can change for a stable
+                // identity (the type tag is keyed by the same identity).
+                (sel.getChildAt(1) as? android.widget.LinearLayout)?.let { texts ->
+                    (texts.getChildAt(0) as? TextView)?.let { if (it.text.toString() != fresh.displayName) it.text = fresh.displayName }
+                    (texts.getChildAt(1) as? TextView)?.let { if (it.text.toString() != fresh.address) it.text = fresh.address }
+                }
+                paint()
+            }
         }
 
         // ── Pass-15 (proper scrolling with many devices): the ScrollView ──────
@@ -5228,11 +5256,16 @@ class SendFragment : Fragment() {
         capScrollHeight(listScroll, listContainer, measureWidthPx = minOf(dp(300), resources.displayMetrics.widthPixels - dp(96)))
 
         // The live updater: re-reads the authoritative sources every second
-        // while the modal is open. Rebuilds the rows ONLY when the device set
-        // or a label actually changed (a signature over identity+name+
-        // address) so selection taps and scroll positions are never disturbed
-        // by churn; the title's count follows the live list on every tick.
+        // while the modal is open. ── PASS 29 (first-click reliability): a
+        // signature change now triggers a DIFFERENTIAL reconcile, never a
+        // wholesale rebuild — only rows that actually appeared, vanished or
+        // relabeled are touched, so a press in flight on any untouched row
+        // can never be cancelled by list maintenance (the reported "first
+        // click sometimes doesn't register; the second works"); the title's
+        // count follows the live list on every tick.
         val pollHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        fun signatureOf(rows: List<TargetRow>): String =
+            rows.joinToString("|") { it.key.id + "=" + it.displayName + "/" + it.address }
         var lastSignature = ""
         val poller = object : Runnable {
             override fun run() {
@@ -5243,24 +5276,57 @@ class SendFragment : Fragment() {
                 // device stops counting the moment it disappears — its
                 // selection key simply never matches a live row again).
                 refreshSendToTitle()
-                val sig = rows.joinToString("|") { it.key.id + "=" + it.displayName + "/" + it.address }
+                val sig = signatureOf(rows)
                 if (sig != lastSignature) {
                     lastSignature = sig
-                    // Preserve the scroll position across the rebuild, and
-                    // cap the scroll height again for the new row count.
-                    val scrollY = listScroll.scrollY
-                    listContainer.removeAllViews()
-                    for (r in rows) addDeviceRow(r)
-                    listContainer.requestLayout()
-                    capScrollHeight(listScroll, listContainer,
-                        measureWidthPx = minOf(dp(300), resources.displayMetrics.widthPixels - dp(96)))
-                    listScroll.post { listScroll.scrollTo(0, scrollY.coerceAtMost((listContainer.height - listScroll.height).coerceAtLeast(0))) }
+                    // PASS 29 differential reconcile: vanished devices drop
+                    // only their own views; new devices append their own;
+                    // stable identities are RELABELED in place; and the
+                    // deterministic order is restored by moving only the
+                    // views that actually sit at the wrong index.
+                    val liveIds = rows.map { it.key.id }.toHashSet()
+                    val toRemove = rowViews.keys.filter { it !in liveIds }
+                    var structural = toRemove.isNotEmpty()
+                    for (id in toRemove) {
+                        rowViews.remove(id)?.let { listContainer.removeView(it) }
+                        rowBinders.remove(id)
+                    }
+                    for (r in rows) {
+                        if (rowViews.containsKey(r.key.id)) rowBinders[r.key.id]?.invoke(r)
+                        else { addDeviceRow(r); structural = true }
+                    }
+                    var expected = 0
+                    for (r in rows) {
+                        val v = rowViews[r.key.id] ?: continue
+                        if (listContainer.indexOfChild(v) != expected) {
+                            listContainer.removeView(v)
+                            listContainer.addView(v, expected)
+                            structural = true
+                        }
+                        expected++
+                    }
+                    if (structural) {
+                        // Preserve the scroll position across the structural
+                        // change, and cap the scroll height again for the new
+                        // row count.
+                        val scrollY = listScroll.scrollY
+                        listContainer.requestLayout()
+                        capScrollHeight(listScroll, listContainer,
+                            measureWidthPx = minOf(dp(300), resources.displayMetrics.widthPixels - dp(96)))
+                        listScroll.post { listScroll.scrollTo(0, scrollY.coerceAtMost((listContainer.height - listScroll.height).coerceAtLeast(0))) }
+                    }
                 }
                 pollHandler.postDelayed(this, 1000)
             }
         }
         dialog?.setOnDismissListener { pollHandler.removeCallbacksAndMessages(null) }
-        for (r in snapshotRows()) addDeviceRow(r)
+        val initialRows = snapshotRows()
+        for (r in initialRows) addDeviceRow(r)
+        // PASS 29: the initial build seeds the signature too. The old empty
+        // seed made the FIRST tick (one second after the modal opened —
+        // exactly when a person starts tapping) rebuild the entire list for
+        // no reason, eating any press in flight across it.
+        lastSignature = signatureOf(initialRows)
         pollHandler.postDelayed(poller, 1000)
     }
 

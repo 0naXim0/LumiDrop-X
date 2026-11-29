@@ -1890,8 +1890,68 @@ object TransferManager {
         // the page's own reconnect re-dispatch) re-opens the same row with a
         // reset counter — still one card, now honestly from 0%.
         reopenInterruptedDownloadForRange(qsItemName, fileName, peerIp, rangeStart)?.let { return it }
+        // ── PASS 29 (duplicate delivery, the root fix) ──────────────────────
+        // A re-request of the SAME Quick-Share item by the SAME client within
+        // [SAME_LOGICAL_DOWNLOAD_REOPEN_MS] of that delivery's completion is
+        // the SAME logical transfer — return its identity with ZERO state
+        // change. The shape this closes: the enhanced-Safari download manager
+        // the iPad 4 runs issues a DUPLICATE GET alongside its own confirmed
+        // re-request (documented at apiQSDl's gate comment). While the row is
+        // still ACTIVE the duplicate simply attaches (connectionCount++, one
+        // delivery); but a SMALL body completes in milliseconds, so the
+        // duplicate lands AFTER completion — and this fallback used to mint a
+        // FRESH row for it: the file was delivered twice and the sender's
+        // History recorded two successes for one user send (History is
+        // id-keyed and idempotent, so the second record could only ever come
+        // from a second identity — this was the whole bug). Large bodies
+        // never hit it (the duplicate arrives mid-stream and attaches), which
+        // is exactly the reported "only small ZIPs duplicate" correlation.
+        //
+        // The completed row ABSORBS its own late duplicate: progress,
+        // completion and abort callbacks all no-op on a terminal row, so the
+        // redundant connection can never produce a second History entry, a
+        // false Completed card, a re-await wedge or a phantom failure — the
+        // bytes simply stream through the identity the delivery already owns
+        // (the download manager discards its own duplicate body). A
+        // LEGITIMATE new send can never be blocked by this window:
+        // uniqueQueueName mints a fresh QS item name per send, and this
+        // lookup keys on the item name — only a redundant fetch of THIS
+        // delivery can match it. The plain-download side has had the same
+        // discipline since §2 (reopenCompleted); the QS side now closes the
+        // gap, and dismissed rows are covered through the terminal memory.
+        recentlyCompletedQuickShareId(qsItemName, peerIp, SAME_LOGICAL_DOWNLOAD_REOPEN_MS)?.let { return it }
         return start(Direction.DOWNLOAD, fileName, totalBytes, peerIp, peerName,
             source = Source.QUICK_SHARE, qsItemName = qsItemName, filePath = filePath)
+    }
+
+    /** PASS 29 (duplicate delivery): the identity of the Quick-Share delivery
+     *  that COMPLETED for this exact item+client within [withinMs], whether
+     *  the row still lingers in the live map or only in the terminal memory
+     *  — or null (no such delivery: first send, or a send old enough that a
+     *  repeat is legitimately fresh again). Used by
+     *  [claimOrStartActiveQuickShare] to absorb a download manager's late
+     *  duplicate GET into the logical transfer that already happened. */
+    private fun recentlyCompletedQuickShareId(qsItemName: String, peerIp: String, withinMs: Long): String? {
+        val now = System.currentTimeMillis()
+        transfers.values
+            .filter {
+                it.status == Status.COMPLETED && it.source == Source.QUICK_SHARE &&
+                    it.direction == Direction.DOWNLOAD &&
+                    it.qsItemName == qsItemName && it.peerIp == peerIp &&
+                    now - it.finishedAt <= withinMs
+            }
+            .maxByOrNull { it.seq }?.let { return it.id }
+        // Terminal-memory half — the row may already have been dismissed from
+        // the live map. Serving through a dismissed row's id is safe: every
+        // per-id callback (progress, completion, abort) is a no-op for a row
+        // that no longer exists, so the redundant fetch stays invisible.
+        terminalMemory.entries
+            .filter {
+                it.value.status == Status.COMPLETED && it.value.qsItemName == qsItemName &&
+                    it.value.peerIp == peerIp && now - it.value.finishedAt <= withinMs
+            }
+            .maxByOrNull { it.value.finishedAt }?.let { return it.key }
+        return null
     }
 
     /** True if a PENDING or ACTIVE plain-download transfer already exists for
@@ -3310,7 +3370,14 @@ object TransferManager {
                                // owns its in-place Range resume; re-offering it
                                // would race a SECOND, from-zero download against
                                // the real one).
-                               val interrupted: Boolean, val bytes: Long)
+                               val interrupted: Boolean, val bytes: Long,
+                               // ── PASS 29 (duplicate delivery): the QS item name ──
+                               // the row served — the terminal-memory half of the
+                               // recently-completed absorb lookup (see
+                               // claimOrStartActiveQuickShare), so a dismissed
+                               // completed row can still absorb its own late
+                               // duplicate fetch. Null for every non-QS row.
+                               val qsItemName: String? = null)
 
     private val terminalMemory = java.util.concurrent.ConcurrentHashMap<String, TerminalRec>()
 
@@ -3321,7 +3388,10 @@ object TransferManager {
     private fun rememberTerminal(t: Transfer) {
         if (t.direction != Direction.DOWNLOAD) return
         terminalMemory[t.id] = TerminalRec(t.fileName, t.peerIp, t.status, System.currentTimeMillis(),
-            t.interrupted, t.transferredBytes)
+            t.interrupted, t.transferredBytes,
+            // PASS 29: carry the QS item name (see TerminalRec's own doc) —
+            // null for every non-QS row, exact for every QS one.
+            if (t.source == Source.QUICK_SHARE) t.qsItemName else null)
         // Bounded by construction: TTL-sweep first, then oldest-first trim.
         if (terminalMemory.size > TERMINAL_MEMORY_CAP) {
             val cutoff = System.currentTimeMillis() - TERMINAL_MEMORY_TTL_MS
@@ -3339,6 +3409,36 @@ object TransferManager {
     /** Terminal status of a recently-finished download by transfer id, or
      *  null once the memory entry has aged out. */
     fun terminalStateFor(id: String): Status? = terminalMemory[id]?.status
+
+    /** PASS 30 (duplicate delivery): true when this transfer id genuinely
+     *  reached COMPLETED — whether the row still lingers in the live map or
+     *  only in the terminal memory. Lets the HTTP layer verify an absorb
+     *  candidate is really a completed delivery (not a failed/cancelled one
+     *  that shares the identity shape) before serving a late duplicate
+     *  through it. */
+    fun isRowCompleted(id: String): Boolean =
+        transfers[id]?.status == Status.COMPLETED || terminalMemory[id]?.status == Status.COMPLETED
+
+    /** ── PASS 30 (transfer-identity integrity): is this QS item name still ──
+     *  an ACTIVE identity in the ROW lifecycle for any of these peers — a
+     *  live row in ANY state (PENDING/ACTIVE/FAILED rows can all still be
+     *  claimed, attached-to, re-opened or absorbed by name+peer), or a
+     *  terminal-memory entry (TTL-bounded to 60s by its own cap). The
+     *  queue-side name mint (uniqueQueueName) consults this so a genuinely
+     *  NEW send of the same filename NEVER reuses a name that the Pass-29
+     *  duplicate absorb, the interrupted re-open or the plain claim paths
+     *  could still mistake for the previous transfer — the reported
+     *  "send Report.zip again right after it completed and the second send
+     *  was swallowed" shape. peerIps == null means broadcast — any peer's
+     *  identity counts. */
+    fun qsIdentityInUse(qsItemName: String, peerIps: Set<String>?): Boolean {
+        for (t in transfers.values)
+            if (t.source == Source.QUICK_SHARE && t.direction == Direction.DOWNLOAD &&
+                t.qsItemName == qsItemName && (peerIps == null || t.peerIp in peerIps)) return true
+        for (r in terminalMemory.values)
+            if (r.qsItemName == qsItemName && (peerIps == null || r.peerIp in peerIps)) return true
+        return false
+    }
 
     /** §2 Reconnect: how long the engine keeps a FAILED download's record —
      *  the window in which /api/transfer/reconnect can still resolve it and
